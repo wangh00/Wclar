@@ -9,6 +9,7 @@
   --glaze: #ffffff68;
   --rim: #ffffffea;
   --panel: #ffffffec;
+  --blue: #3055bc;
   --accent: #e2edff;
   --lilac: #eeeaff;
   --shadow: 0 5px 16px #2c3a7510, 0 1px 3px #22365c16;
@@ -25,6 +26,7 @@
   --glaze: #21263687;
   --rim: #ffffff38;
   --panel: #1b1e2aff;
+  --blue: #a6c5ff;
   --accent: #1b2944;
   --lilac: #28203d;
   --shadow: 0 8px 18px #0002;
@@ -68,15 +70,24 @@ nav a:hover, footer a:hover, .guide .link:hover, .meta a:hover { opacity: .62 }
 }
 .hero::after { background: url(ribbon.svg) center top / 100% 100% no-repeat }
 .dark .hero::after { opacity: .35; mix-blend-mode: luminosity; filter: brightness(.65) }
-.intro { padding: clamp(58px,5.2vw,92px) 18px 0; animation: rise .65s ease-out both }
+.intro { padding: clamp(48px,5.1vw,84px) 18px 0; animation: rise .65s ease-out both }
 h1 {
-  font: 700 clamp(74px,7.45vw,118px)/1.09 "Segoe UI", Arial, sans-serif;
-  letter-spacing: -.051em; padding-right: .05em;
-  color: transparent; background: linear-gradient(160deg,var(--ink) 42%,var(--muted) 84%);
-  background-clip: text;
+  font-size: clamp(42px,5vw,78px);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -.045em;
+  text-wrap: balance;
 }
-.intro p { margin: 16px 0 30px; color: var(--soft); font-size: clamp(19px,1.7vw,26px); letter-spacing: .035em }
-:lang(en) .intro p { letter-spacing: -.028em }
+h1 .size { white-space: nowrap }
+h1 strong {
+  font-weight: inherit;
+  background: linear-gradient(110deg,#1369da,#7046d8);
+  background-clip: text;
+  color: transparent;
+}
+.dark h1 strong { background-image: linear-gradient(110deg,#7fc6ff,#c2a0ff) }
+.intro p { margin: 18px auto 28px; color: var(--soft); font-size: clamp(17px,1.4vw,21px); text-wrap: balance }
+:root:lang(en) .intro p { letter-spacing: -.014em; max-width: 40em }
 .actions { justify-content: center; gap: 15px }
 .pill { border-radius: 40px; height: 54px; padding: 0 26px; gap: 11px; font-weight: 600; line-height: 1; white-space: nowrap }
 .primary, .tabs [aria-pressed=true] { color: var(--paper); background: var(--ink); box-shadow: 0 6px 14px #11204a26, inset 0 1px 2px #ffffff52 }
@@ -87,12 +98,15 @@ h1 {
 .pill:hover { transform: translateY(-2px); box-shadow: 0 9px 24px #2337632b }
 .pill:active, .tabs button:active { transform: scale(.97) }
 .meta { margin: 16px auto 0; font-size: 13px; color: var(--muted); word-spacing: 3px }
-#mirror:not([hidden]) { display: inline-flex; align-items: center; gap: 5px; min-height: 40px; padding: 0 10px; font-size: 14px; color: var(--soft) }
+#mirror:not([hidden]) { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; margin-left: 9px; padding-left: 12px; border-left: 1px solid var(--line); font-size: inherit; color: inherit }
 #mirror svg { width: 16px; height: 16px }
 #mirror:hover span { text-decoration: underline; text-underline-offset: 3px }
 #mirror:disabled { cursor: progress; opacity: .6 }
-#download-status { min-height: 1.6em; font-size: 13px; color: var(--soft) }
-.gallery { margin: clamp(6px,1vw,24px) auto 0; width: min(78%,1080px); scroll-margin-top: 24px; animation: rise .8s .08s ease-out both }
+#download-status { font-size: 13px; color: var(--soft) }
+.speed-link { display: inline-flex; align-items: center; gap: 6px; margin-top: 19px; color: var(--blue); font-size: 15px; font-weight: 600 }
+.speed-link svg { width: 16px; height: 16px; transform: rotate(135deg); transition: transform .2s }
+.speed-link:hover svg { transform: translateY(3px) rotate(135deg) }
+.gallery { margin: clamp(26px,2.8vw,44px) auto 0; width: min(78%,1080px); scroll-margin-top: 24px; animation: rise .8s .08s ease-out both }
 .frame {
   display: block; width: 100%; padding: 10px; border-radius: 26px; cursor: zoom-in;
   background: linear-gradient(130deg,#ffffffa6,#ffffff36 42%,#ffffff84);
@@ -114,8 +128,28 @@ dialog::backdrop { background: #080d1dbd; backdrop-filter: blur(10px) }
 dialog button { position: absolute; right: 0; bottom: calc(100% + 8px); border-radius: 50%; background: white; color: black; width: 36px; height: 36px; display: grid; place-items: center }
 .content { width: min(84%,1040px); margin: 100px auto; display: grid; grid-template-columns: 4fr 5fr; gap: 10%; scroll-margin-top: 40px }
 h2 { font-size: clamp(34px,3.1vw,50px); letter-spacing: -.045em; line-height: 1.25; text-wrap: balance }
+.content h2 { white-space: pre-line }
 .content p { line-height: 1.9; color: var(--muted); margin: 22px 0 }
-.demo, .archives, .remote { align-items: center }
+.speed, .demo, .archives, .remote { align-items: center }
+.timings {
+  margin: 0; padding: clamp(22px,3vw,38px); border-radius: 26px;
+  background: linear-gradient(128deg, var(--accent), var(--lilac));
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.timings figcaption { display: flex; align-items: center; gap: 16px }
+.timings svg { width: 52px; height: auto; flex: none; stroke: none }
+.timings b { font-size: clamp(17px,1.5vw,21px) }
+.timings small { display: block; font-size: 14px; color: var(--soft); line-height: 1.65 }
+.timings dl { display: grid; grid-template-columns: 1fr 1fr; margin: 26px 0 20px; padding-block: 22px; border-block: 1px solid var(--line) }
+.timings dl div + div { border-left: 1px solid var(--line); padding-left: 15% }
+.timings dt { font-size: 15px; color: var(--soft) }
+.timings dd { margin: 4px 0 0; font-size: clamp(36px,3.9vw,56px); font-weight: 650; line-height: 1.15; letter-spacing: -.04em; color: var(--blue); white-space: nowrap }
+.timings dd span { font-size: .4em; letter-spacing: 0 }
+@media (min-width: 741px) {
+  .remote { grid-template-columns: 5fr 4fr }
+  .remote > div:first-child { grid-area: 1 / 2 }
+}
+
 .remote img { display: block; margin: auto; width: min(100%, 455px); height: auto; border-radius: 4%; box-shadow: 0 16px 52px -12px #20356542, 0 0 0 1px var(--line) }
 :root:lang(en) .remote img:lang(zh), :root:lang(zh) .remote img:lang(en) { display: none }
 .archives > div { min-width: 0 }
@@ -142,8 +176,16 @@ details { border-bottom: 1px solid var(--line) }
 summary { padding: 20px 0; justify-content: space-between; gap: 20px; font-size: 18px; font-weight: 600; list-style: none }
 summary::-webkit-details-marker { display: none }
 summary::after { content: "+"; font-size: 24px; font-weight: 400; line-height: 1 }
-details[open] summary::after { content: "−" }
+details[open] > summary::after { content: "−" }
 details p:first-of-type { margin-top: 0 }
+.topic > details { padding-left: 14px; border-bottom: 0 }
+.topic > details summary { font-size: 16px; padding-block: 11px; color: var(--soft); font-weight: 500 }
+.topic > details:last-child { margin-bottom: 14px }
+.topic > details[open] > summary { color: var(--blue); font-weight: 600 }
+.guide > div { min-width: 0; overflow-wrap: anywhere }
+.get { text-align: center; padding: 64px 18px; background: linear-gradient(transparent, var(--accent)) }
+.get .pill { width: fit-content; margin: 26px auto 0 }
+
 .appearance { display: block; max-width: 100%; height: auto; margin: 0 auto 24px; border-radius: 22px }
 .guide .link { width: fit-content; margin-top: 26px }
 footer { gap: 26px; padding: 36px 0; border-top: 1px solid var(--line) }
@@ -159,7 +201,7 @@ footer .brand { margin-right: auto; font-size: 18px }
   .content { gap: 5%; width: 88% }
   .toolbar { gap: 8px }
   #language::after { display: none }
-  nav { gap: 20px }
+  nav { gap: 14px; font-size: 13px }
   .hero::after { height: 830px }
 }
 @media (max-width: 740px) {
@@ -173,20 +215,32 @@ footer .brand { margin-right: auto; font-size: 18px }
   nav a { padding: 10px }
   .hero::before, .hero::after { top: -68px; height: 690px }
   .hero::after { background-size: 125% 100% }
-  .intro { padding: 55px 10px 0 }
-  h1 { font-size: clamp(52px,14.5vw,80px) }
+  .intro { padding: 38px 12px 0 }
+  h1 { font-size: clamp(27px,8vw,46px) }
+  h1 .size { display: block; margin-top: 6px }
+  h1 strong { font-size: 1.46em }
+  .intro p span { display: block }
+  .speed-link { font-size: clamp(12px,3.4vw,14px); margin-top: 14px }
+  #mirror:not([hidden]) { margin-left: 4px; padding-left: 7px }
+  .timings dl { margin-block: 18px; padding-block: 16px }
+  .timings small { font-size: 13px }
+  .timings figcaption { gap: 12px }
+  .timings svg { width: 42px }
+  .get h2 { font-size: 26px }
+  .guide.content { margin-bottom: 16px }
+
   .intro p { margin: 14px 0 25px; font-size: clamp(15px,4.05vw,20px); letter-spacing: 0 }
   .actions { gap: 10px }
   .pill, .pill.glass { font-size: 14px; height: 46px; gap: 8px; padding: 0 17px }
   .pill svg, .pill.glass svg:first-child { width: 17px; height: 17px }
   .meta { font-size: 12px; word-spacing: 1px; margin-top: 14px }
-  .gallery { margin-top: 6px; width: 94% }
+  .gallery { margin-top: 22px; width: 94% }
   .frame { border-radius: 15px; padding: 5px }
   .frame img { border-radius: 10px }
   .tabs { width: min(100%,480px); margin: 24px auto 14px; gap: 2px; border-radius: 18px; padding: 4px }
   .tabs button { flex: 1 0 23%; justify-content: center; flex-direction: column; font-size: 12px; gap: 4px; padding: 8px 0; border-radius: 14px }
   .descriptions { font-size: 14px; margin: 0 auto; width: 90% }
-  .content { grid-template-columns: 1fr; gap: 26px; margin: 70px auto }
+  .content { grid-template-columns: minmax(0,1fr); gap: 26px; margin: 70px auto }
   .content p { font-size: 15px }
   .sample { padding: 14px }
   .guide { padding-top: 48px }
@@ -197,9 +251,20 @@ footer .brand { margin-right: auto; font-size: 18px }
 @media (max-width: 385px) {
   .pill, .pill.glass { padding: 0 12px; font-size: 13px }
   .arrow { display: none }
+  #mirror:not([hidden]) { display: flex; margin: 6px auto 0; padding-left: 0; border: none }
+  .timings { padding: 18px }
+  .timings dd { font-size: 31px }
+  .timings dt { font-size: 14px }
+  .timings b { font-size: 15px }
+
   #language { padding: 0 4px }
 }
-@media (forced-colors: active) { h1 { color: CanvasText } }
+@media (max-width: 350px) {
+  .intro { padding-inline: 6px }
+  :root:lang(en) h1 { font-size: 26px }
+  .pill, .pill.glass { padding: 0 10px }
+}
+@media (forced-colors: active) { h1 strong { color: CanvasText } }
 @media (prefers-reduced-motion: reduce) {
   :root { scroll-behavior: auto }
   * { animation: none !important; transition: none !important }
