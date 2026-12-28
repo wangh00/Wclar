@@ -1,8 +1,7 @@
 #include "index.h"
 #include "filesystem/watch.h"
-#include "operations/analysis.h"
+#include "operations/folder_sizes.h"
 #include <fstream>
-#include <sstream>
 #include <unordered_map>
 
 namespace {
@@ -21,7 +20,7 @@ struct BackgroundIndex {
 };
 
 struct FileHeader {
-    uint32_t version=0x4d464d07;
+    uint32_t version=0x4d464d08;
     DWORD serial;
     Bytes journal;
     LONGLONG cursor;
@@ -33,10 +32,16 @@ struct GroupHeader {
     uint32_t length, items, characters, hidden;
 };
 
-Path cacheFile(const Path& cache,const Path& root,const wstring& rules={}) {
+std::optional<Bytes> availableSpace(const Path& cache) {
+    ULARGE_INTEGER available{};
+    if (!GetDiskFreeSpaceExW(cache.c_str(),&available,nullptr,nullptr)) return std::nullopt;
+    return available.QuadPart;
+}
+
+Path cacheFile(const Path& cache,const Path& root,const vector<Path>& rules) {
     Bytes hash=14695981039346656037ULL;
     for (auto c:lower(root.wstring())) hash=(hash^c)*1099511628211ULL;
-    if (!rules.empty()) hash^=std::hash<wstring>{}(rules);
+    for (const auto& rule:rules) hash=(hash^std::hash<Path>{}(rule))*1099511628211ULL;
     return cache/(to_wstring(hash)+L".mfi");
 }
 
@@ -60,7 +65,7 @@ bool save(const Path& file,const Catalog& index) {
     write(index.root.c_str(),header.rootLength);
     for (const auto& folder:index.folders) {
         const GroupHeader group{folder.id,uint32_t(folder.path.native().size()),uint32_t(folder.items.size()),
-                                uint32_t(folder.names.size()),folder.hidden};
+                                uint32_t(folder.names.size()),folder.hidden|(folder.gaps?4u:0u)};
         write(&group,1);
         write(folder.path.c_str(),group.length);
         write(folder.items.data(),group.items);
@@ -72,7 +77,7 @@ bool save(const Path& file,const Catalog& index) {
     return false;
 }
 
-bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
+bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated,const std::atomic_bool& stopping) {
     const auto handle=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
                                   nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if (handle==INVALID_HANDLE_VALUE) return false;
@@ -102,7 +107,7 @@ bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
     migrated=legacyLength || header.version==0x4d464d06;
     struct LegacyItem { IndexedName item; uint32_t length; };
     const auto recordSize=legacyLength?sizeof(LegacyItem):sizeof(IndexedName);
-    if ((!migrated && header.version!=FileHeader{}.version) || header.serial!=index.serial ||
+    if ((!migrated && header.version!=0x4d464d07 && header.version!=FileHeader{}.version) || header.serial!=index.serial ||
         (header.mft && !volumeAccess) || header.rootLength!=index.root.native().size() ||
         !header.folders || header.folders>left/sizeof(GroupHeader)) return false;
     wstring root(header.rootLength,0);
@@ -111,13 +116,14 @@ bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
     std::unordered_map<Path,unsigned> hiddenFolders;
     size_t count=0;
     for (uint32_t i=0;i<header.folders;++i) {
+        if (stopping) return false;
         GroupHeader group;
         if (!read(&group,1) || group.length>32767 ||
             group.items*recordSize+group.characters*2ULL>Bytes(left) || group.items>group.characters ||
             group.characters>group.items*255ULL) return false;
         wstring directory(group.length,0);
         if (!read(directory.data(),group.length) || directory.find(L'\0')!=wstring::npos) return false;
-        FolderIndex folder{directory,group.id,group.hidden};
+        FolderIndex folder{directory,group.id,group.hidden&3u};
         if (!under(folder.path,index.root) || folder.path.lexically_normal()!=folder.path) return false;
         folder.items.resize(group.items);
         folder.names.resize(group.characters);
@@ -134,6 +140,7 @@ bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
         if (!folder.items.empty() && folder.items.front().offset) return false;
         if (!read(folder.names.data(),group.characters)) return false;
         for (const auto& item:folder.items) {
+            if (stopping) return false;
             const auto end=&item==&folder.items.back()?group.characters:(&item+1)->offset;
             if (end<=item.offset || end>group.characters || end-item.offset>255) return false;
             const auto name=folder.name(item);
@@ -152,6 +159,8 @@ bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
                 updated.add(folder.name(item),item.attributes,item.size,item.modified);
             folder=std::move(updated);
         }
+        folder.gaps=header.version==FileHeader{}.version?(group.hidden&4)!=0:
+            (header.skipped || !index.exclusions.empty() || under(file.parent_path(),folder.path));
         count+=folder.items.size();
         folders.push_back(std::move(folder));
     }
@@ -243,7 +252,10 @@ bool walk(Catalog& index,vector<FolderIndex> pending,const Path& excluded,const 
                 if (!wcscmp(data.cFileName,L".") || !wcscmp(data.cFileName,L"..")) continue;
                 if (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
                     const auto path=folder.path/data.cFileName;
-                    if (under(path,excluded) || index.skips(path)) continue;
+                    if (under(path,excluded) || index.skips(path)) {
+                        folder.gaps=true;
+                        continue;
+                    }
                     if (!(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
                         pending.push_back({path,0,folder.hidden | visibilityOf(data.dwFileAttributes)});
                 }
@@ -253,7 +265,10 @@ bool walk(Catalog& index,vector<FolderIndex> pending,const Path& excluded,const 
                     return false;
                 }
             } while (FindNextFileW(find,&data));
-            if (GetLastError()!=ERROR_NO_MORE_FILES) ++index.skipped;
+            if (GetLastError()!=ERROR_NO_MORE_FILES) {
+                folder.gaps=true;
+                ++index.skipped;
+            }
             FindClose(find);
         }
         index.count+=folder.items.size();
@@ -295,6 +310,7 @@ bool update(Catalog& index,const ChangedPaths& paths,const Path& excluded,const 
         if (changes==groups.end()) continue;
         const auto& files=changes->second;
         FolderIndex next{folder.path,folder.id,folder.hidden};
+        next.gaps=folder.gaps;
         next.items.reserve(folder.items.size()+files.size());
         next.names.reserve(folder.names.size());
         for (const auto& item:folder.items) {
@@ -314,7 +330,10 @@ bool update(Catalog& index,const ChangedPaths& paths,const Path& excluded,const 
             const auto find=FindFirstFileExW(path.c_str(),FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,0);
             if (find==INVALID_HANDLE_VALUE) continue;
             FindClose(find);
-            if ((data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && index.skips(path)) continue;
+            if ((data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && index.skips(path)) {
+                next.gaps=true;
+                continue;
+            }
             addItem(next,data);
             if ((data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
                 pending.push_back({folder.path/data.cFileName,0,folder.hidden | visibilityOf(data.dwFileAttributes)});
@@ -397,7 +416,6 @@ IndexUsage manageIndexes(const Path& cache,IndexAction action) {
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
     constexpr Bytes lifetime=30ULL*86400*10000000;
-    const auto limit=Bytes(indexLimitMiB.load())<<20;
     const auto invalid=[](const Path& file) {
         std::ifstream input(file,std::ios::binary);
         if (!input) return false;
@@ -415,17 +433,39 @@ IndexUsage manageIndexes(const Path& cache,IndexAction action) {
         const auto code=GetLastError();
         return code==ERROR_FILE_NOT_FOUND || code==ERROR_PATH_NOT_FOUND;
     };
-    std::ranges::sort(files,{},&Snapshot::used);
-    for (const auto& file:files) {
-        if (action!=IndexAction::Clear && usage.bytes<=limit && time(now)<=file.used+lifetime &&
-            (action!=IndexAction::Clean || !invalid(file.path))) continue;
+    const auto remove=[&](const Snapshot& file) {
         if (!DeleteFileW(file.path.c_str()) && GetLastError()!=ERROR_FILE_NOT_FOUND) {
             ++usage.errors;
-            continue;
+            return;
         }
         usage.bytes-=file.size;
+    };
+    std::erase_if(files,[&](const Snapshot& file) {
+        if (action!=IndexAction::Clear && time(now)<=file.used+lifetime &&
+            (action!=IndexAction::Clean || !invalid(file.path))) return false;
+        remove(file);
+        return true;
+    });
+    if (files.empty()) return usage;
+    const auto space=availableSpace(cache);
+    if (!space) return usage;
+    const auto largest=std::ranges::max_element(files,{},&Snapshot::size)->size;
+    const auto limit=indexBudget(*space,largest);
+    if (usage.bytes<=limit) return usage;
+    std::ranges::sort(files,{},&Snapshot::used);
+    for (const auto& file:files) {
+        if (usage.bytes<=limit) break;
+        remove(file);
     }
     return usage;
+}
+
+Bytes Catalog::snapshotBytes() const {
+    Bytes bytes=sizeof(FileHeader)+root.native().size()*sizeof(wchar_t);
+    for (const auto& folder:folders)
+        bytes+=sizeof(GroupHeader)+folder.items.size()*sizeof(IndexedName)+
+               (folder.path.native().size()+folder.names.size())*sizeof(wchar_t);
+    return bytes;
 }
 
 bool Catalog::skips(const Path& folder) const {
@@ -440,7 +480,7 @@ bool FastSearch::matches(const vector<Path>& paths) const {
         [](const Path& a,const Path& b){return !_wcsicmp(a.c_str(),b.c_str());});
 }
 
-std::shared_ptr<FastSearch> FastSearch::acquire(const Path& cache,vector<Path> roots,const wstring& exclusions) {
+std::shared_ptr<FastSearch> FastSearch::acquire(const Path& cache,vector<Path> roots,const vector<Path>& exclusions) {
     // Only the UI thread attaches panes. Workers keep the index alive until the last pane leaves.
     static vector<std::weak_ptr<FastSearch>> engines;
     std::erase_if(engines,[](const auto& item){return item.expired();});
@@ -482,7 +522,43 @@ void FastSearch::detach(const Pane* pane) {
 }
 
 static void collectFolderTotals(const Catalog& index,const SearchRequest& request,Batch& batch) {
-    if (!index.exclusions.empty() || index.mft || index.skipped || !index.issue.empty() || request.scan->sizeCache.empty()) return;
+    if (!index.issue.empty() || index.mft) return;
+    // Keep direct bytes and child IDs separately so gaps only cost a local enumeration.
+    if (index.journal && index.serial) {
+        IndexedSizes sizes{index.serial,request.hidden,index.journal,index.cursor};
+        std::unordered_map<std::wstring_view,Bytes> ids;
+        const auto count=std::min<size_t>(8192,index.folders.size());
+        for (size_t i=0;i<count;++i) {
+            const auto& folder=index.folders[i];
+            if (folder.id) ids.emplace(folder.path.native(),folder.id);
+        }
+        size_t inspected=0;
+        for (size_t i=0;i<count;++i) {
+            const auto& folder=index.folders[i];
+            if (!folder.id || folder.gaps || (folder.hidden&~request.hidden)) continue;
+            IndexedSizes::Directory node;
+            const auto complete=std::ranges::all_of(folder.items,[&](const IndexedName& item) {
+                if ((++inspected&2047)==0 && request.scan->stopSearch) return false;
+                if (visibilityOf(item.attributes)&~request.hidden) return true;
+                constexpr DWORD skip=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|
+                                     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN;
+                if (item.attributes&skip) return false;
+                if (item.attributes&FILE_ATTRIBUTE_DIRECTORY) {
+                    const auto child=ids.find((folder.path/folder.name(item)).native());
+                    if (child==ids.end()) return false;
+                    node.children.push_back(child->second);
+                    return true;
+                }
+                if (item.size==ULLONG_MAX) return false;
+                node.direct+=item.size;
+                return true;
+            });
+            if (request.scan->stopSearch) return;
+            if (complete) sizes.nodes.emplace(folder.id,std::move(node));
+        }
+        if (!sizes.nodes.empty()) folderSizes.offer(std::move(sizes));
+    }
+    if (!index.exclusions.empty() || index.skipped || request.scan->sizeCache.empty()) return;
     const auto start=index.root.native().size()+(index.root.has_filename()?1:0);
     std::unordered_map<std::wstring_view,Bytes> totals;
     size_t checked=0;
@@ -501,6 +577,7 @@ static void collectFolderTotals(const Catalog& index,const SearchRequest& reques
             }
             if (!(item.attributes&FILE_ATTRIBUTE_DIRECTORY)) bytes+=item.size;
         }
+        if (folder.gaps) bytes=ULLONG_MAX;
         for (auto pos=start;;++pos) {
             pos=path.find(L'\\',pos);
             const auto child=path.substr(0,pos);
@@ -522,20 +599,16 @@ static void collectFolderTotals(const Catalog& index,const SearchRequest& reques
 }
 
 void FastSearch::run(bool rebuild) {
-    vector<Path> rules;
-    std::wistringstream input(exclusions);
-    for (wstring item;std::getline(input,item,L';');) {
-        const auto begin=item.find_first_not_of(L" \t");
-        if (begin==item.npos) continue;
-        auto path=Path(item.substr(begin,item.find_last_not_of(L" \t")-begin+1)).lexically_normal();
-        if (!path.has_filename() && path.has_relative_path()) path=path.parent_path();
-        rules.push_back(std::move(path));
-    }
     std::error_code error;
     std::filesystem::create_directories(cache,error);
     static std::once_flag initialTrim;
     if (cacheWriter && !error)
-        std::call_once(initialTrim,[&]{manageIndexes(cache,IndexAction::Trim);});
+        std::call_once(initialTrim,[&]{manageIndexes(cache,IndexAction::Clean);});
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    GlobalMemoryStatusEx(&memory);
+    const auto warmLimit=std::min<Bytes>(256ULL<<20,memory.ullAvailPhys/8);
+    vector<Bytes> footprints(roots.size());
+    vector<bool> oversized(roots.size());
     vector<Catalog> catalogs;
     vector<std::unique_ptr<Watch>> watches(roots.size());
     ULONGLONG retryAt=0;
@@ -566,6 +639,7 @@ void FastSearch::run(bool rebuild) {
             // Only an idle worker can reuse positions. Index updates publish a fresh search.
             batch=paging && more && scan.matches ? scan.matches->page(current,stopping)
                 : findNames(catalogs,current,stopping,client.pending?&client:nullptr,paging?&previous:nullptr);
+            if (more && !batch.limited) scan.matches.reset();
             if (!batch.finished) return;
         }
         size_t total=0,skipped=0;
@@ -585,9 +659,9 @@ void FastSearch::run(bool rebuild) {
             batch.status+=L"    "+index.root.wstring()+L" "+index.issue;
             if (catalogs.size()==1) batch.hint=index.issue;
         }
-        if (!writable) batch.status+=tr(Text::MemoryOnly);
+        if (!writable || std::ranges::find(oversized,true)!=oversized.end()) batch.status+=tr(Text::MemoryOnly);
         if (results && !stage.empty() && !total && batch.items.empty()) batch.hint=tr(Text::IndexBuilding);
-        if (completed && !current.scan->sizeCache.empty() && !(collected&(1u<<current.hidden))) {
+        if (completed && current.scan->useSizeTotals && !(collected&(1u<<current.hidden))) {
             collectFolderTotals(*completed,current,batch);
             if (!current.scan->stopSearch) collected|=1u<<current.hidden;
         }
@@ -614,6 +688,7 @@ void FastSearch::run(bool rebuild) {
         if (stopping) return false;
         const auto now=GetTickCount64();
         if (now-lastPulse<40) return true;
+        if (count>warmLimit/sizeof(IndexedName)) keepWarm=false;
         partial=count;
         if (WaitForSingleObject(wake,0)==WAIT_OBJECT_0) publish(true,nullptr,Audience::Pending);
         if (now-lastPulse>=220) {
@@ -622,13 +697,30 @@ void FastSearch::run(bool rebuild) {
         }
         return !stopping;
     };
+    const auto measure=[&](size_t i) {
+        footprints[i]=catalogs[i].snapshotBytes();
+        Bytes total=0;
+        for (const auto bytes:footprints) total+=bytes;
+        keepWarm=total<=warmLimit;
+    };
     const auto persist=[&](size_t i) {
         const auto& index=catalogs[i];
-        if (cacheWriter && writable && !index.folders.empty() && !stopping) {
-            writable=save(cacheFile(cache,index.root,exclusions),index);
-            if (writable) manageIndexes(cache,IndexAction::Trim);
-        }
         dirty[i]=false;
+        measure(i);
+        if (!cacheWriter || !writable || index.folders.empty() || stopping) return;
+        const auto file=cacheFile(cache,index.root,exclusions);
+        const auto space=availableSpace(cache);
+        if (!space) {
+            writable=false;
+            return;
+        }
+        oversized[i]=*space<footprints[i] || footprints[i]>indexBudget(*space-footprints[i],footprints[i]);
+        if (oversized[i]) {
+            DeleteFileW(file.c_str());
+            return;
+        }
+        writable=save(file,index);
+        if (writable) manageIndexes(cache,IndexAction::Trim);
     };
     const auto build=[&](size_t i,bool force) {
         BackgroundIndex priority;
@@ -640,7 +732,7 @@ void FastSearch::run(bool rebuild) {
             index.issue=errorText(reason);
             return;
         }
-        index.exclusions=rules;
+        index.exclusions=exclusions;
         if (under(root,cache) || index.skips(root)) {
             index.issue=tr(Text::IndexExcluded);
             return;
@@ -662,7 +754,7 @@ void FastSearch::run(bool rebuild) {
         index.serial=serial;
         bool migrated=false;
         const auto snapshot=cacheFile(cache,root,exclusions);
-        if (!force && serial && load(snapshot,index,bool(owner),migrated)) {
+        if (!force && serial && load(snapshot,index,bool(owner),migrated,stopping)) {
             if (cacheWriter) {
                 const auto handle=CreateFileW(snapshot.c_str(),FILE_WRITE_ATTRIBUTES,
                     FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
@@ -673,6 +765,7 @@ void FastSearch::run(bool rebuild) {
                     CloseHandle(handle);
                 }
             }
+            measure(i);
             cached=true;
             stage=tr(Text::Checking);
             partial=index.count;
@@ -691,8 +784,11 @@ void FastSearch::run(bool rebuild) {
                 }
             }
         }
+        if (stopping) return;
+        // Do not retain a second drive-sized catalog while replacing a stale snapshot.
+        if (owner && footprints[i]>warmLimit) index=Catalog{root};
         Catalog fresh{root};
-        fresh.exclusions=rules;
+        fresh.exclusions=exclusions;
         fresh.serial=serial;
         stage=tr(Text::Indexing)+root.wstring();
         partial=0;
@@ -704,7 +800,7 @@ void FastSearch::run(bool rebuild) {
         }
         if (stopping) return;
         fresh=Catalog{root};
-        fresh.exclusions=rules;
+        fresh.exclusions=exclusions;
         fresh.serial=serial;
         if (journal) beginJournal(directory,fresh);
         if (index.folders.empty()) {
@@ -740,7 +836,8 @@ void FastSearch::run(bool rebuild) {
         watches[i]=std::move(watch);
         changes[i].clear();
         renamed[i]={};
-        dirty[i]=overflow[i]=false;
+        dirty[i]=overflow[i]=oversized[i]=false;
+        footprints[i]=0;
         catalogs[i]=Catalog{roots[i]};
         build(i,force);
         if (!watches[i]->active && catalogs[i].issue.empty()) catalogs[i].issue=tr(Text::WatchError);

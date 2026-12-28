@@ -5,6 +5,7 @@
 #include <chrono>
 #include <list>
 #include <set>
+#include <span>
 
 using Microsoft::WRL::ComPtr;
 
@@ -153,7 +154,7 @@ void Pane::populateRows() {
     }
     const bool needSize=(!prefiltered && t.filters.contains(3)) || (grouped() && t.group==4);
     const auto rowSize=[&](const Entry& entry) {
-        if (!needSize || !entry.directory() || (t.sort==3 && !t.searching())) return entry.size;
+        if (!needSize || !entry.directory()) return entry.size;
         return scan->folderBytes(entry);
     };
     FILETIME clock{};
@@ -375,6 +376,23 @@ struct Tile {
     int rows[2]{-1,-1};
     bool queued=false;
     ~Tile() { if (image) DeleteObject(image); }
+
+    void prepareShellImage() {
+        BITMAP bitmap{};
+        if (!GetObjectW(image,sizeof(bitmap),&bitmap) || !bitmap.bmBits || bitmap.bmBitsPixel!=32) return;
+        const std::span pixels(static_cast<RGBQUAD*>(bitmap.bmBits),size_t(bitmap.bmWidth)*bitmap.bmHeight);
+        // Shell icons can use straight alpha. GdiAlphaBlend requires premultiplied channels.
+        if (std::ranges::none_of(pixels,[](RGBQUAD pixel) {
+            return std::max({pixel.rgbRed,pixel.rgbGreen,pixel.rgbBlue})>pixel.rgbReserved;
+        })) return;
+        for (auto& pixel:pixels) {
+            const auto alpha=pixel.rgbReserved;
+            if (alpha==255) continue;
+            pixel.rgbRed=BYTE((pixel.rgbRed*alpha+127)/255);
+            pixel.rgbGreen=BYTE((pixel.rgbGreen*alpha+127)/255);
+            pixel.rgbBlue=BYTE((pixel.rgbBlue*alpha+127)/255);
+        }
+    }
 };
 
 struct GridCache {
@@ -483,7 +501,8 @@ struct GridCache {
                     }
                     if (!next->image) {
                         const auto mode=folder?SIIGBF_ICONONLY:SIIGBF_RESIZETOFIT;
-                        factory->GetImage({next->side,next->side},mode,&next->image);
+                        if (SUCCEEDED(factory->GetImage({next->side,next->side},mode,&next->image)))
+                            next->prepareShellImage();
                     }
                 }
                 next->ready=true;
@@ -498,12 +517,15 @@ struct GridCache {
 void Window::trimImages(bool minimized) {
     if (minimized) {
         clearListFrame();
+        vector<RGBQUAD>().swap(alternateBackdrop);
+        vector<RGBQUAD>().swap(backdropPixels);
+        backdropLayout={};
         thumbnails.reset();
         properties.reset();
         KillTimer(hwnd,102);
         return;
     }
-    if (!thumbnails) {
+    if (!thumbnails && alternateBackdrop.empty()) {
         KillTimer(hwnd,102);
         return;
     }
@@ -511,7 +533,10 @@ void Window::trimImages(bool minimized) {
         CreateMemoryResourceNotification(LowMemoryResourceNotification),CloseHandle);
     BOOL low=FALSE;
     if (!QueryMemoryResourceNotification(pressure.get(),&low) || !low) return;
+    folderSizes.shrink();
     clearListFrame();
+    vector<RGBQUAD>().swap(alternateBackdrop);
+    if (!thumbnails) return;
     auto& cache=*thumbnails;
     const auto keep=std::max(0,cache.last[0]-cache.first[0])+std::max(0,cache.last[1]-cache.first[1]);
     while (cache.recent.size()>size_t(keep)) cache.erase(cache.recent.back()->path);
@@ -576,7 +601,7 @@ LRESULT Window::drawGrid(Pane& p,NMLVCUSTOMDRAW& drawing) {
     }
     auto& cache=*thumbnails;
     const auto path=entry.path();
-    const int side=std::min(192,p.gridSide);
+    const int side=std::min(entry.directory()?256:192,p.gridSide);
     const auto found=cache.entries.find(path);
     auto tile=found==cache.entries.end()?nullptr:found->second;
     const bool load=!p.scrolling && !p.failed && !p.snapshotOnly;

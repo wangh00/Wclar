@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Wclar VERSION 1.0.7 LANGUAGES C CXX RC)
+project(Wclar VERSION 1.0.8 LANGUAGES C CXX RC)
 include(resources/locales/catalog.cmake)
 include(FetchContent)
 function(remote_libraries)
@@ -63,6 +63,7 @@ set(query_sources
 )
 set(speed_sources
     src/ui/window.cpp
+    src/ui/pane.cpp
     src/ui/glass.cpp
     src/ui/computer.cpp
     src/ui/icons.cpp
@@ -92,6 +93,7 @@ set(compact_sources
     src/ui/space.cpp
     src/operations/archivers.cpp
     src/operations/transfer.cpp
+    src/operations/tasks.cpp
     src/operations/remote_transfer.cpp
     src/operations/archive.cpp
     src/operations/rename.cpp

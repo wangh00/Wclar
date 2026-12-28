@@ -293,6 +293,10 @@ void Window::glass(HDC dc,RECT rect,Material style,float opacity) {
             return;
         }
         if (panelLayer) {
+            if (!wallpaper && tool==Tool::Browse) {
+                const int margin=px(24);
+                g.SetClip(Rect(rect.left+margin,rect.top+margin,rect.right-rect.left,rect.bottom-rect.top),CombineModeExclude);
+            }
             const BYTE alpha=wallpaper?BYTE(255-transparency[2]*115/100):255;
             SolidBrush paper(night?Color(alpha,28,29,32):Color(alpha,tool==Tool::Computer?244:255,tool==Tool::Computer?245:255,tool==Tool::Computer?246:255));
             Pen shade(Color(0x18000000),2.f);
@@ -746,6 +750,19 @@ static void paintListTransition(Window& window,HWND list) {
         return;
     }
     auto& frame=window.listFrame.dc;
+    const bool details=!old.dc && !window.wheelMotion.duration && !window.wallpaper &&
+                       ListView_GetView(list)==LV_VIEW_DETAILS;
+    if (details) {
+        RECT last{};
+        int bottom=area.bottom;
+        if (frame) bottom=window.listFrame.area.bottom;
+        if (!frame && ListView_GetItemRect(list,ListView_GetItemCount(list)-1,&last,LVIR_BOUNDS))
+            bottom=last.bottom+1;
+        if (bottom>area.top && bottom<area.bottom) {
+            fill(dc,{0,bottom,area.right,area.bottom},white);
+            area.bottom=bottom;
+        }
+    }
     if (!frame) {
         window.listFrame.allocate(dc,{0,0,area.right,area.bottom});
         if (!frame) {
@@ -754,10 +771,35 @@ static void paintListTransition(Window& window,HWND list) {
             return;
         }
         fill(frame,area,white);
-        DefSubclassProc(list,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(frame),PRF_CLIENT);
+        if (!details) DefSubclassProc(list,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(frame),PRF_CLIENT);
+        if (details) {
+            // 详情行已完全自绘，直接绘入快照，省去列表控件的第二层缓冲。
+            NMLVCUSTOMDRAW drawing{};
+            auto& paint=drawing.nmcd;
+            paint.hdr.hwndFrom=list;
+            paint.hdr.idFrom=GetDlgCtrlID(list);
+            paint.hdc=frame;
+            paint.dwDrawStage=CDDS_PREPAINT;
+            window.styleRows(drawing);
+            paint.dwDrawStage=CDDS_ITEMPREPAINT;
+            const int count=ListView_GetItemCount(list);
+            for (int i=ListView_GetTopIndex(list);i<count;++i) {
+                if (!ListView_GetItemRect(list,i,&paint.rc,LVIR_BOUNDS) || paint.rc.top>=area.bottom) break;
+                paint.dwItemSpec=i;
+                window.styleRows(drawing);
+            }
+        }
     }
     const bool scrolling=window.wheelMotion.duration!=0;
     const int width=area.right,height=area.bottom-area.top;
+    const float remaining=1-window.reveal.value;
+    const int shift=window.slideDirection*int(std::round(window.px(30)*remaining));
+    const BYTE opacity=BYTE(255-std::round((old.dc?255:65)*remaining));
+    if (!scrolling && opacity==255 && !shift) {
+        BitBlt(dc,0,area.top,width,height,frame,0,area.top,SRCCOPY);
+        EndPaint(list,&ps);
+        return;
+    }
     HDC buffer{};
     const auto paint=BeginBufferedPaint(dc,&area,BPBF_COMPATIBLEBITMAP,nullptr,&buffer);
     const auto target=paint?buffer:dc;
@@ -770,18 +812,20 @@ static void paintListTransition(Window& window,HWND list) {
                frame,0,area.top+std::max(0,-dy),SRCCOPY);
     }
     if (!scrolling) {
-        const float remaining=1-window.reveal.value;
-        const int shift=window.slideDirection*int(std::round(window.px(30)*remaining));
         const int retreat=window.slideDirection*int(std::round(window.px(12)*(1-remaining)));
-        fill(target,area,white);
-        if (old.dc) {
-            const int w=std::min(width,int(old.area.right))-std::abs(retreat);
-            const int h=std::min(height,int(old.area.bottom-area.top));
-            if (w>0 && h>0) BitBlt(target,std::max(0,-retreat),area.top,w,h,old.dc,std::max(0,retreat),area.top,SRCCOPY);
+        const int w=std::min(width,int(old.area.right))-std::abs(retreat);
+        const int h=std::min(height,int(old.area.bottom-area.top));
+        const int x=std::max(0,-retreat);
+        if (!old.dc || w<=0 || h<height) fill(target,area,white);
+        if (old.dc && w>0 && h>0) {
+            if (h==height && x) fill(target,{0,area.top,x,area.bottom},white);
+            if (h==height && x+w<width) fill(target,{x+w,area.top,width,area.bottom},white);
+            BitBlt(target,x,area.top,w,h,old.dc,std::max(0,retreat),area.top,SRCCOPY);
         }
-        const BYTE opacity=BYTE(255-std::round((old.dc?255:65)*remaining));
-        GdiAlphaBlend(target,std::max(0,shift),area.top,width-std::abs(shift),height,frame,
-                      std::max(0,-shift),area.top,width-std::abs(shift),height,{AC_SRC_OVER,0,opacity,0});
+        const int span=width-std::abs(shift);
+        if (opacity && span>0)
+            GdiAlphaBlend(target,std::max(0,shift),area.top,span,height,frame,
+                          std::max(0,-shift),area.top,span,height,{AC_SRC_OVER,0,opacity,0});
     }
     if (paint) EndBufferedPaint(paint,TRUE);
     EndPaint(list,&ps);
@@ -1170,11 +1214,16 @@ void Window::tick() {
             continue;
         }
         if (motion==&reveal) {
+            const auto unchanged=[&](int scale) {
+                return std::round(scale*(1-previous))==std::round(scale*(1-motion->value));
+            };
+            if (motion->duration && listFrame.dc && unchanged(px(30)) && unchanged(previousList.dc?255:65) &&
+                (!previousList.dc || std::round(px(12)*previous)==std::round(px(12)*motion->value))) continue;
             if (!motion->duration) {
                 previousList.reset();
                 clearListFrame();
             }
-            InvalidateRect(enteringList,nullptr,FALSE);
+            InvalidateRect(enteringList,listFrame.dc?&listFrame.area:nullptr,FALSE);
             for (auto& p:panes)
                 if (p.list==enteringList && IsWindowVisible(p.empty)) InvalidateRect(p.empty,nullptr,TRUE);
             continue;

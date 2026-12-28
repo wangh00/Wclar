@@ -16,8 +16,11 @@ struct Pane;
 void searchContent(HWND window,int side,Path root,SearchRequest request);
 
 enum class IndexAction { Measure, Trim, Clean, Clear };
-inline constexpr unsigned indexLimits[]{128,256,512,1024,2048};
-inline std::atomic_uint indexLimitMiB=512;
+constexpr Bytes indexBudget(Bytes available,Bytes largest) {
+    constexpr Bytes ceiling=2048ULL<<20;
+    const auto target=largest>=ceiling/2?ceiling:std::max(512ULL<<20,largest*2);
+    return std::min(target,available/20);
+}
 struct IndexUsage {
     Bytes bytes=0;
     unsigned errors=0;
@@ -33,16 +36,17 @@ struct FastSearch : std::enable_shared_from_this<FastSearch> {
         bool pending;
     };
     Path cache;
-    wstring exclusions;
+    vector<Path> exclusions;
     vector<Path> roots;
     HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::atomic_bool stopping = false;
+    std::atomic_bool keepWarm = true;
     std::mutex lock;
     vector<Client> clients;
     bool rebuildRequested=false;
 
     ~FastSearch() { CloseHandle(wake); }
-    static std::shared_ptr<FastSearch> acquire(const Path& cache,vector<Path> roots,const wstring& exclusions={});
+    static std::shared_ptr<FastSearch> acquire(const Path& cache,vector<Path> roots,const vector<Path>& exclusions={});
     bool matches(const vector<Path>& paths) const;
     void submit(const Pane* pane,HWND window,int side,SearchRequest next,bool rebuild);
     void detach(const Pane* pane);
@@ -65,6 +69,7 @@ struct FolderIndex {
     Bytes id = 0;
     unsigned hidden = 0;
     uint32_t nameMask = 0;
+    bool gaps = false;
     vector<IndexedName> items;
     vector<wchar_t> names;
     size_t pathKey = std::hash<wstring>{}(lower(path.wstring()));
@@ -87,6 +92,7 @@ struct Catalog {
     wstring issue;
     bool mft = false;
     vector<Path> exclusions;
+    Bytes snapshotBytes() const;
     bool skips(const Path& folder) const;
 };
 
@@ -94,6 +100,7 @@ struct IndexMatches {
     struct Group {
         const FolderIndex* folder;
         size_t first;
+        bool mft;
     };
     struct Hit {
         uint32_t group,offset;
@@ -102,6 +109,7 @@ struct IndexMatches {
     vector<uint32_t> positions;
     vector<Hit> ranked;
     std::unordered_set<wstring> otherTypes;
+    bool mft=false;
     bool limited=false;
     bool descending=false;
     Batch page(const SearchRequest& request,const std::atomic_bool& stopping);

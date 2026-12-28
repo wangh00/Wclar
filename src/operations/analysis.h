@@ -112,6 +112,7 @@ struct Analysis {
     std::unordered_map<Path,std::string> remoteTags;
     unsigned hidden=0;
     std::atomic_bool cancelled=false, ready=false;
+    std::atomic_bool interrupted=false;
     std::atomic_size_t scanned=0, checked=0;
     vector<ToolRow> rows;
     size_t skipped=0, differences=0;

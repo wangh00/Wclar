@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.0.8
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.8/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Open drives more smoothly.** Reduced pauses when opening the first drive just after launch, including with a maximized window.
+- **See folder sizes as you scroll.** Wclar prioritizes visible folders, reuses cached sizes on return and refreshes stale results in the background.
+- **Manage search indexes in one place.** Settings → Search now lets you rebuild the current index, clear the cache and exclude folders by name or path. Wclar adjusts the cache limit automatically.
+- **Get more consistent search results.** Fixed missing or out-of-order results when filtering and loading more matches across drives.
+- **Customize the interface font.** Choose a font in Settings → Appearance or restore the default. Large folder icons now have clearer edges without the green fringe.
+- **Close Wclar from the taskbar.** Closing the window from the taskbar now works even with a dialog open. The About page links to GitHub and the Wclar website.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **首次打开盘符更流畅**。减少刚启动就打开第一个盘符时的停顿，最大化窗口下也做了优化。
+- **按需计算文件夹大小**。优先计算当前可见的文件夹，再次进入时先显示缓存结果，后台更新已过期的大小。
+- **集中管理搜索索引**。在「设置 → 搜索」中可重建当前范围的索引、清空缓存，按目录名或完整路径排除文件夹。缓存容量由程序自动调整。
+- **修复搜索结果遗漏和排序问题**。跨盘搜索时，筛选或继续加载结果后，部分匹配项可能遗漏或顺序不对，本版已修复。
+- **支持自定义界面字体**。在「设置 → 外观」中可选择字体或恢复默认。放大文件夹图标时，边缘更清晰，绿边也已修复。
+- **从任务栏直接关闭窗口**。打开二级弹窗时也能从任务栏关闭 Wclar。「关于」页面新增 GitHub 仓库和官网链接。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.0.7
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.7/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

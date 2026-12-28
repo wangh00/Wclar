@@ -3,6 +3,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <fstream>
+#include <sstream>
 #include "ids.h"
 
 using namespace winrt::Windows::Data::Json;
@@ -194,6 +195,66 @@ TagMap readTags(const JsonObject& config) {
     return tags;
 }
 
+void mergeTags(JsonObject& config,const TagMap& before,const TagMap& changed) {
+    auto latest=readTags(config);
+    // Merge changed color bits without undoing concurrent edits to the same file.
+    for (const auto& [path,records]:before) {
+        auto& current=latest[path];
+        for (const auto& old:records) {
+            const auto found=std::ranges::find_if(current,[&](const FileTag& tag) {
+                return tag.serial==old.serial && tag.id==old.id;
+            });
+            if (found==current.end()) continue;
+            const auto updated=changed.find(path);
+            unsigned keep=0;
+            if (updated!=changed.end()) {
+                for (const auto& tag:updated->second)
+                    if (tag.serial==old.serial && tag.id==old.id) keep=tag.mask;
+            }
+            found->mask&=~(old.mask&~keep);
+            if (!found->mask) current.erase(found);
+        }
+        if (current.empty()) latest.erase(path);
+    }
+    for (const auto& [path,records]:changed) {
+        auto& current=latest[path];
+        const auto prior=before.find(path);
+        for (auto record:records) {
+            if (prior!=before.end()) {
+                for (const auto& old:prior->second)
+                    if (old.serial==record.serial && old.id==record.id) record.mask&=~old.mask;
+            }
+            const auto existing=std::ranges::find(current,record.serial,&FileTag::serial);
+            if (existing==current.end()) {
+                if (record.mask) current.push_back(record);
+                continue;
+            }
+            if (record.id!=existing->id) continue;
+            existing->mask|=record.mask;
+            existing->replaced=record.replaced;
+        }
+    }
+    JsonObject colors;
+    JsonArray files;
+    for (const auto& [path,records]:latest) {
+        for (const auto& record:records) {
+            if (!record.serial) {
+                colors.SetNamedValue(path.c_str(),JsonValue::CreateNumberValue(record.mask));
+                continue;
+            }
+            JsonArray fields;
+            fields.Append(JsonValue::CreateStringValue(path.c_str()));
+            fields.Append(JsonValue::CreateNumberValue(record.mask));
+            fields.Append(JsonValue::CreateNumberValue(record.serial));
+            fields.Append(JsonValue::CreateStringValue(to_wstring(record.id)));
+            fields.Append(JsonValue::CreateBooleanValue(record.replaced));
+            files.Append(fields);
+        }
+    }
+    config.SetNamedValue(L"tags",colors);
+    config.SetNamedValue(L"tagFiles",files);
+}
+
 vector<Path> readPins(const JsonObject& config,const Path& home) {
     vector<Path> pins;
     const bool implicitHome=!config.GetNamedBoolean(L"customQuickAccess",false);
@@ -204,6 +265,17 @@ vector<Path> readPins(const JsonObject& config,const Path& home) {
         pins.emplace_back(path.c_str());
     }
     return pins;
+}
+
+PinIDs readPinIDs(const JsonObject& config) {
+    PinIDs ids;
+    for (const auto item:config.GetNamedArray(L"pinFiles",JsonArray())) {
+        const auto fields=item.GetArray();
+        const auto serial=DWORD(fields.GetNumberAt(1));
+        const auto id=wcstoull(fields.GetStringAt(2).c_str(),nullptr,10);
+        if (serial) ids.emplace(fields.GetStringAt(0).c_str(),FileTag{0,serial,id,fields.GetBooleanAt(3)});
+    }
+    return ids;
 }
 
 void readLists(const JsonObject& config,Window& window) {
@@ -227,13 +299,8 @@ void readLists(const JsonObject& config,Window& window) {
         window.addresses.emplace_back(entry.GetString().c_str());
     }
     window.pins=std::move(pins);
-    window.pinIDs.clear();
-    for (const auto item:config.GetNamedArray(L"pinFiles",JsonArray())) {
-        const auto fields=item.GetArray();
-        const auto serial=DWORD(fields.GetNumberAt(1));
-        const auto id=wcstoull(fields.GetStringAt(2).c_str(),nullptr,10);
-        if (serial) window.pinIDs.emplace(fields.GetStringAt(0).c_str(),FileTag{0,serial,id,fields.GetBooleanAt(3)});
-    }
+    window.savedPins=window.pins;
+    window.pinIDs=readPinIDs(config);
     window.spaces=std::move(spaces);
     window.searches.clear();
     for (const auto& item:config.GetNamedArray(L"searches",JsonArray())) {
@@ -266,7 +333,6 @@ JsonObject readConfig(const Path& file) {
 void mergeItem(JsonObject& latest,const JsonArray& source,std::wstring_view key,const wstring& name) {
     const auto target=latest.GetNamedArray(key);
     const auto matches=[&](const auto& item) {
-        if (key==L"pins") return !_wcsicmp(item.GetString().c_str(),name.c_str());
         return item.GetObject().GetNamedString(L"name")==name;
     };
     const auto updated=std::find_if(source.begin(),source.end(),matches);
@@ -277,6 +343,95 @@ void mergeItem(JsonObject& latest,const JsonArray& source,std::wstring_view key,
     }
     if (updated!=source.end()) target.Append(*updated);
 }
+
+using SettingsEdit=std::function<void(JsonObject&)>;
+
+struct SettingsBatch {
+    HWND source{};
+    vector<SettingsEdit> edits;
+    std::map<Path,FolderView,PathOrder> views;
+
+    bool commit(const Path& data) {
+        winrt::handle mutex(CreateMutexW(nullptr,FALSE,L"Local\\Wclar.Settings"));
+        const auto wait=WaitForSingleObject(mutex.get(),2000);
+        if (wait!=WAIT_OBJECT_0 && wait!=WAIT_ABANDONED) return false;
+        const auto unlock=[](HANDLE handle){ReleaseMutex(handle);};
+        const std::unique_ptr<void,decltype(unlock)> owner(mutex.get(),unlock);
+        const auto file=data/L"settings.json";
+        try {
+            auto config=readConfig(file);
+            if (!config) {
+                CreateDirectoryW(data.c_str(),nullptr);
+                config=JsonObject::Parse(LR"({"hidden":false,"extensions":true,"compact":false,"pins":[],"workspaces":[]})");
+            }
+            for (const auto& edit:edits) edit(config);
+            if (config.HasKey(L"indexLimitMiB")) config.Remove(L"indexLimitMiB");
+            if (!views.empty()) {
+                auto folders=config.GetNamedObject(L"views",JsonObject());
+                for (const auto& [path,view]:views) folders.SetNamedValue(path.c_str(),writeView(view));
+                config.SetNamedValue(L"views",folders);
+            }
+            const auto tmp=data/L"settings.tmp";
+            std::ofstream output(tmp,std::ios::binary);
+            output<<winrt::to_string(config.Stringify());
+            output.close();
+            if (output && MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+                return true;
+            DeleteFileW(tmp.c_str());
+            return false;
+        } catch (const winrt::hresult_error&) {
+            return false;
+        }
+    }
+};
+
+struct SettingsWriter {
+    std::mutex lock;
+    SettingsBatch pending;
+    std::atomic_bool active=false,failed=false;
+    std::jthread worker;
+
+    void enqueue(HWND window,SettingsEdit edit,std::map<Path,FolderView,PathOrder> views) {
+        std::lock_guard guard(lock);
+        pending.source=window;
+        if (edit) pending.edits.push_back(std::move(edit));
+        for (auto& [path,view]:views) pending.views.insert_or_assign(path,std::move(view));
+        if (active.exchange(true)) return;
+        worker=std::jthread([this,data=Window::data] {
+            winrt::init_apartment();
+            for (;;) {
+                Sleep(50);
+                SettingsBatch batch;
+                {
+                    std::lock_guard guard(lock);
+                    batch=std::exchange(pending,{});
+                }
+                const bool saved=batch.commit(data);
+                std::unique_lock guard(lock);
+                if (!saved) {
+                    // Replay older edits first. More recent folder views take precedence.
+                    pending.edits.insert(pending.edits.begin(),std::make_move_iterator(batch.edits.begin()),
+                                         std::make_move_iterator(batch.edits.end()));
+                    pending.views.merge(batch.views);
+                    if (pending.source) continue;
+                    pending.source=batch.source;
+                    active=false;
+                    failed=true;
+                    PostMessageW(batch.source,SettingsFailed,0,0);
+                    break;
+                }
+                failed=false;
+                if (pending.source) continue;
+                active=false;
+                guard.unlock();
+                notifySettings(HWND_BROADCAST);
+                break;
+            }
+            winrt::uninit_apartment();
+        });
+    }
+};
+SettingsWriter settingsWriter;
 }
 
 bool Window::initializeData(const Path& profile) {
@@ -361,6 +516,7 @@ bool Window::initializeData(const Path& profile) {
 }
 
 void Window::loadSettings(bool refreshSettings) {
+    if (refreshSettings && settingsWriter.active) return;
     const auto file=data/L"settings.json";
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (!GetFileAttributesExW(file.c_str(),GetFileExInfoStandard,&info) && GetLastError()==ERROR_FILE_NOT_FOUND) return;
@@ -369,8 +525,10 @@ void Window::loadSettings(bool refreshSettings) {
         const auto config=readConfig(file);
         if (!config) return;
         readLists(config,*this);
+        const auto oldFont=fontFamily;
         if (config.HasKey(L"appearance")) {
             const auto style=config.GetNamedObject(L"appearance");
+            fontFamily=style.GetNamedString(L"font",L"").c_str();
             motionLevel=std::clamp(int(style.GetNamedNumber(L"motion",2)),0,2);
             accentIndex=std::clamp(int(style.GetNamedNumber(L"accent",0)),0,3);
             if (refreshSettings) setMotion();
@@ -410,10 +568,22 @@ void Window::loadSettings(bool refreshSettings) {
         presets(L"compareRules",compareRules,4);
         notifyTransfers=config.GetNamedBoolean(L"notifyTransfers",false);
         startSpace=config.GetNamedString(L"startupSpace",L"").c_str();
-        const auto limit=config.GetNamedNumber(L"indexLimitMiB",512);
-        if (std::ranges::find(indexLimits,limit)!=std::end(indexLimits)) indexLimitMiB=unsigned(limit);
-        const auto previousExclusions=indexExclusions;
-        indexExclusions=config.GetNamedString(L"indexExclusions",L"").c_str();
+        vector<Path> rules;
+        const auto savedRules=config.GetNamedValue(L"indexExclusions",nullptr);
+        if (savedRules && savedRules.ValueType()==JsonValueType::String) {
+            std::wistringstream input(savedRules.GetString().c_str());
+            for (wstring item;std::getline(input,item,L';');) {
+                const auto begin=item.find_first_not_of(L" \t");
+                if (begin==item.npos) continue;
+                auto path=Path(item.substr(begin,item.find_last_not_of(L" \t")-begin+1)).lexically_normal();
+                if (!path.has_filename() && path.has_relative_path()) path=path.parent_path();
+                rules.push_back(std::move(path));
+            }
+        }
+        if (savedRules && savedRules.ValueType()==JsonValueType::Array)
+            for (const auto& rule:savedRules.GetArray()) rules.emplace_back(rule.GetString().c_str());
+        const bool rulesChanged=rules!=indexExclusions;
+        indexExclusions=std::move(rules);
         newTabPath=config.GetNamedString(L"newTabPath",L"").c_str();
         reopenWindows=config.GetNamedBoolean(L"reopenWindows",false);
         checkItems=config.GetNamedBoolean(L"checkItems",false);
@@ -428,11 +598,11 @@ void Window::loadSettings(bool refreshSettings) {
             if (option.key && !shortcuts.insert(option.key).second) option.key=0;
         }
         if (!refreshSettings) return;
-        if (previousExclusions!=indexExclusions && tool==Tool::Browse)
+        if (rulesChanged && tool==Tool::Browse)
             for (int side=0;side<=int(dual);++side) if (panes[side].current().fast) refresh(side);
         if (oldTheme!=theme) applyTheme(theme);
         if (oldLanguage!=preference()) updateWindowsLanguage();
-        if (oldCompact!=compact) {
+        if (oldCompact!=compact || oldFont!=fontFamily) {
             setFonts();
             layout();
         }
@@ -482,208 +652,202 @@ void Window::saveView(Pane* changed) {
     if (!SetTimer(hwnd,73,600,nullptr)) flushViews();
 }
 
-void Window::flushViews() {
+void Window::flushViews(bool wait) {
     if (!pendingViews.empty()) saveSettings(L"views");
+    if (!wait) return;
+    if (settingsWriter.worker.joinable()) settingsWriter.worker.join();
+    if (settingsWriter.pending.source) {
+        settingsWriter.enqueue(hwnd,{},{});
+        settingsWriter.worker.join();
+    }
+    settingsFailed();
+}
+
+void Window::settingsFailed() {
+    if (settingsWriter.failed.exchange(false)) showError(hwnd,tr(Text::SettingsWrite)+data.wstring());
 }
 
 void Window::saveSettings(std::wstring_view key,const wstring& name,const std::function<bool()>& editTags) {
     KillTimer(hwnd,73);
     if (!configError.empty()) return;
-    const auto file=data/L"settings.json";
-    winrt::handle mutex(CreateMutexW(nullptr,FALSE,L"Local\\Wclar.Settings"));
-    const auto wait=WaitForSingleObject(mutex.get(),key==L"viewsIdle"?0:2000);
-    if (wait==WAIT_TIMEOUT && key==L"viewsIdle") {
-        SetTimer(hwnd,73,300,nullptr);
-        return;
-    }
-    const auto write=[&] {
-        if (wait!=WAIT_OBJECT_0 && wait!=WAIT_ABANDONED) return false;
-        const auto unlock=[](HANDLE handle){ReleaseMutex(handle);};
-        const std::unique_ptr<void,decltype(unlock)> owner(mutex.get(),unlock);
-        CreateDirectoryW(data.c_str(),nullptr);
-        WIN32_FILE_ATTRIBUTE_DATA info{};
-        const bool changed=GetFileAttributesExW(file.c_str(),GetFileExInfoStandard,&info) &&
-            CompareFileTime(&settingsModified,&info.ftLastWriteTime)!=0;
-        try {
-            auto config=readConfig(file);
-            const bool fresh=!config;
-            if (fresh) config=JsonObject();
-            if (fresh || key==L"language")
-                config.SetNamedValue(L"language",JsonValue::CreateStringValue(languageCodes[int(preference())]));
-            if (fresh || key==L"folderSizes")
-                config.SetNamedValue(L"folderSizes",JsonValue::CreateNumberValue(int(sizeMode)));
-            const auto flag=[&](std::wstring_view field,bool value) {
-                if (fresh || key==field) config.SetNamedValue(field,JsonValue::CreateBooleanValue(value));
-            };
-            flag(L"sizeHdd",sizeHdd);
-            flag(L"sizeNetwork",sizeNetwork);
-            flag(L"hidden",hidden&1);
-            flag(L"showProtected",hidden&2);
-            flag(L"extensions",extensions);
-            flag(L"compact",compact);
-            flag(L"checkItems",checkItems);
-            if (fresh || key==L"reopenWindows" || key==L"startupSpace") {
-                config.SetNamedValue(L"reopenWindows",JsonValue::CreateBooleanValue(reopenWindows));
-                config.SetNamedValue(L"startupSpace",JsonValue::CreateStringValue(startSpace));
-            }
-            flag(L"notifyTransfers",notifyTransfers);
-            if (key==L"indexLimitMiB") config.SetNamedValue(key,JsonValue::CreateNumberValue(indexLimitMiB.load()));
-            if (key==L"indexExclusions") config.SetNamedValue(key,JsonValue::CreateStringValue(indexExclusions));
-            if (key==L"newTabPath") config.SetNamedValue(key,JsonValue::CreateStringValue(newTabPath.c_str()));
-            if (key==L"renameRules" || key==L"compareRules") {
-                auto items=config.GetNamedObject(key,JsonObject());
-                const auto& rules=key==L"renameRules"?renameRules:compareRules;
-                const auto match=rules.find(name);
-                if (match!=rules.end()) {
-                    JsonArray values;
-                    for (const auto& value:match->second) values.Append(JsonValue::CreateStringValue(value));
-                    items.SetNamedValue(name,values);
-                }
-                if (match==rules.end() && items.HasKey(name)) items.Remove(name);
-                config.SetNamedValue(key,items);
-            }
-            if (key==L"commands") {
-                auto choices=config.GetNamedObject(key,JsonObject());
-                for (const auto& option:commands) {
-                    if (!name.empty() && name!=option.name) continue;
-                    JsonObject saved;
-                    saved.SetNamedValue(L"key",JsonValue::CreateNumberValue(option.key));
-                    saved.SetNamedValue(L"hidden",JsonValue::CreateBooleanValue(option.hidden));
-                    choices.SetNamedValue(option.name,saved);
-                }
-                config.SetNamedValue(key,choices);
-            }
-            if (key==L"addresses") {
-                JsonArray paths;
-                if (!name.empty()) {
-                    paths.Append(JsonValue::CreateStringValue(name));
-                    for (const auto& entry:config.GetNamedArray(L"addresses",JsonArray())) {
-                        if (paths.Size()==16) break;
-                        if (_wcsicmp(entry.GetString().c_str(),name.c_str())) paths.Append(entry);
-                    }
-                }
-                config.SetNamedValue(L"addresses",paths);
-                addresses.clear();
-                for (const auto& path:paths) addresses.emplace_back(path.GetString().c_str());
-            }
-            if (fresh || key==L"theme") config.SetNamedValue(L"theme",JsonValue::CreateNumberValue(theme));
-            if (fresh || key==L"appearance") {
-                JsonObject style;
-                JsonArray values;
-                for (const int value:transparency) values.Append(JsonValue::CreateNumberValue(value));
-                style.SetNamedValue(L"transparency",values);
-                style.SetNamedValue(L"motion",JsonValue::CreateNumberValue(motionLevel));
-                style.SetNamedValue(L"accent",JsonValue::CreateNumberValue(accentIndex));
-                style.SetNamedValue(L"wallpaper",JsonValue::CreateStringValue(wallpaperFile.c_str()));
-                config.SetNamedValue(L"appearance",style);
-            }
-            if (!pendingViews.empty()) {
-                auto folders=config.GetNamedObject(L"views",JsonObject());
-                for (const auto& [path,view]:pendingViews) folders.SetNamedValue(path.c_str(),writeView(view));
-                config.SetNamedValue(L"views",folders);
-            }
-            if (editTags && !fresh) tags=readTags(config);
-            const bool tagsChanged=editTags && editTags();
-            if (editTags && !tagsChanged && pendingViews.empty()) return true;
-            if (fresh || tagsChanged) {
-                JsonObject colors;
-                JsonArray files;
-                for (const auto& [path,records]:tags) {
-                    for (const auto& record:records) {
-                        if (!record.serial) {
-                            colors.SetNamedValue(path.c_str(),JsonValue::CreateNumberValue(record.mask));
-                            continue;
-                        }
-                        JsonArray fields;
-                        fields.Append(JsonValue::CreateStringValue(path.c_str()));
-                        fields.Append(JsonValue::CreateNumberValue(record.mask));
-                        fields.Append(JsonValue::CreateNumberValue(record.serial));
-                        fields.Append(JsonValue::CreateStringValue(to_wstring(record.id)));
-                        fields.Append(JsonValue::CreateBooleanValue(record.replaced));
-                        files.Append(fields);
-                    }
-                }
-                config.SetNamedValue(L"tags",colors);
-                config.SetNamedValue(L"tagFiles",files);
-            }
-            if (fresh || key==L"pins" || key==L"pinPaths") {
-                if (changed && key==L"pinPaths") {
-                    readLists(config,*this);
-                    scheduleTags();
-                    return true;
-                }
-                if (changed && name.empty()) {
-                    const auto latest=readPins(config,places.front().path);
-                    std::erase_if(pins,[&](const Path& path){return std::ranges::find(latest,path)==latest.end();});
-                    for (const auto& path:latest)
-                        if (std::ranges::find(pins,path)==pins.end()) pins.push_back(path);
-                }
-                JsonArray favorites;
-                for (const auto& path:pins) favorites.Append(JsonValue::CreateStringValue(path.c_str()));
-                const bool merge=!fresh && !name.empty() && config.GetNamedBoolean(L"customQuickAccess",false);
-                if (merge) mergeItem(config,favorites,key,name);
-                if (!merge) config.SetNamedValue(L"pins",favorites);
-                config.SetNamedValue(L"customQuickAccess",JsonValue::CreateBooleanValue(true));
-                JsonArray files;
-                PinIDs current;
-                for (const auto& path:pins) {
-                    const auto saved=pinIDs.find(path);
-                    const FileTag pinID=saved!=pinIDs.end()?saved->second:FileTag{0,tagVolume(path)};
-                    if (!pinID.serial) continue;
-                    current.emplace(path,pinID);
-                    JsonArray fields;
-                    fields.Append(JsonValue::CreateStringValue(path.c_str()));
-                    fields.Append(JsonValue::CreateNumberValue(pinID.serial));
-                    fields.Append(JsonValue::CreateStringValue(to_wstring(pinID.id)));
-                    fields.Append(JsonValue::CreateBooleanValue(pinID.replaced));
-                    files.Append(fields);
-                }
-                pinIDs=std::move(current);
-                config.SetNamedValue(L"pinFiles",files);
-            }
-            if (fresh || key==L"workspaces") {
-                JsonArray list;
-                for (const auto& space:spaces) list.Append(writeSpace(space));
-                if (fresh) config.SetNamedValue(L"workspaces",list);
-                if (!fresh) mergeItem(config,list,key,name);
-            }
-            if (key==L"searches") {
-                JsonArray list;
-                for (const auto& [title,search]:searches) {
-                    auto item=writeTab(search);
-                    item.SetNamedValue(L"name",JsonValue::CreateStringValue(title));
-                    list.Append(item);
-                }
-                if (!config.HasKey(key)) config.SetNamedValue(key,JsonArray());
-                mergeItem(config,list,key,name);
-            }
-            if (changed) readLists(config,*this);
-            const auto tmp=data/L"settings.tmp";
-            std::ofstream output(tmp,std::ios::binary);
-            output<<winrt::to_string(config.Stringify());
-            output.close();
-            if (!output || !MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-                return false;
-            if (!changed && GetFileAttributesExW(file.c_str(),GetFileExInfoStandard,&info))
-                settingsModified=info.ftLastWriteTime;
-            return true;
-        } catch (const winrt::hresult_error&) {
-            return false;
+    SettingsEdit edit;
+    if (key==L"addresses") {
+        if (name.empty()) addresses.clear();
+        if (!name.empty()) {
+            std::erase_if(addresses,[&](const Path& path){return !_wcsicmp(path.c_str(),name.c_str());});
+            addresses.insert(addresses.begin(),name);
+            if (addresses.size()>16) addresses.resize(16);
         }
-    };
-    if (!write()) return showError(hwnd,tr(Text::SettingsWrite)+data.wstring());
-    if (!pendingViews.empty()) {
-        applyViews(views);
-        pendingViews.clear();
+        edit=[name](JsonObject& config) {
+            JsonArray paths;
+            if (!name.empty()) {
+                paths.Append(JsonValue::CreateStringValue(name));
+                for (const auto& entry:config.GetNamedArray(L"addresses",JsonArray())) {
+                    if (paths.Size()==16) break;
+                    if (_wcsicmp(entry.GetString().c_str(),name.c_str())) paths.Append(entry);
+                }
+            }
+            config.SetNamedValue(L"addresses",paths);
+        };
     }
-    notifySettings(hwnd);
-    if ((key==L"reopenWindows" || key==L"startupSpace") && !reopenWindows) DeleteFileW((data/L"windows.json").c_str());
-    if (key==L"views" || key==L"viewsIdle") return;
+    if (editTags) {
+        auto before=tags;
+        if (editTags()) {
+            TagMap changed;
+            for (const auto& [path,records]:tags) {
+                const auto prior=before.find(path);
+                if (prior!=before.end() && prior->second==records) {
+                    before.erase(prior);
+                    continue;
+                }
+                changed.emplace(path,records);
+            }
+            edit=[before=std::move(before),changed=std::move(changed)](JsonObject& config) {
+                mergeTags(config,before,changed);
+            };
+        }
+    }
     if (key==L"pins" || key==L"pinPaths") {
+        PinIDs current;
+        for (const auto& path:pins) {
+            const auto saved=pinIDs.find(path);
+            const auto id=saved!=pinIDs.end()?saved->second:FileTag{0,tagVolume(path)};
+            if (id.serial) current.emplace(path,id);
+        }
+        pinIDs=std::move(current);
+        edit=[pins=pins,ids=pinIDs,before=savedPins,home=places.front().path,name](JsonObject& config) {
+            auto latest=readPins(config,home);
+            auto known=readPinIDs(config);
+            const auto contains=[](const vector<Path>& list,const Path& path) {
+                return pinAt(list,path)!=list.end();
+            };
+            if (!name.empty()) {
+                const auto found=pinAt(latest,name);
+                const bool pinned=contains(pins,name);
+                if (!pinned && found!=latest.end()) latest.erase(found);
+                if (pinned && found==latest.end()) latest.emplace_back(name);
+            }
+            if (name.empty()) {
+                auto ordered=pins;
+                std::erase_if(ordered,[&](const Path& path){return contains(before,path) && !contains(latest,path);});
+                for (const auto& path:latest)
+                    if (!contains(before,path) && !contains(ordered,path)) ordered.push_back(path);
+                latest=std::move(ordered);
+            }
+            JsonArray favorites,files;
+            for (const auto& path:latest) {
+                favorites.Append(JsonValue::CreateStringValue(path.c_str()));
+                const auto updated=ids.find(path);
+                if (updated!=ids.end()) known[path]=updated->second;
+                const auto saved=known.find(path);
+                if (saved==known.end()) continue;
+                JsonArray fields;
+                fields.Append(JsonValue::CreateStringValue(path.c_str()));
+                fields.Append(JsonValue::CreateNumberValue(saved->second.serial));
+                fields.Append(JsonValue::CreateStringValue(to_wstring(saved->second.id)));
+                fields.Append(JsonValue::CreateBooleanValue(saved->second.replaced));
+                files.Append(fields);
+            }
+            config.SetNamedValue(L"pins",favorites);
+            config.SetNamedValue(L"customQuickAccess",JsonValue::CreateBooleanValue(true));
+            config.SetNamedValue(L"pinFiles",files);
+        };
+        savedPins=pins;
         hits.clear();
         if (key==L"pins") scheduleTags();
     }
-    InvalidateRect(hwnd,nullptr,FALSE);
+    if (key==L"workspaces" || key==L"searches") {
+        JsonArray list;
+        if (key==L"workspaces")
+            for (const auto& space:spaces) if (space.name==name) list.Append(writeSpace(space));
+        if (key==L"searches") {
+            for (const auto& [title,search]:searches) {
+                if (title!=name) continue;
+                auto item=writeTab(search);
+                item.SetNamedValue(L"name",JsonValue::CreateStringValue(title));
+                list.Append(item);
+            }
+        }
+        edit=[field=wstring(key),name,value=list.Stringify()](JsonObject& config) {
+            if (!config.HasKey(field)) config.SetNamedValue(field,JsonArray());
+            mergeItem(config,JsonArray::Parse(value),field,name);
+        };
+    }
+    if (key==L"renameRules" || key==L"compareRules") {
+        const auto& rules=key==L"renameRules"?renameRules:compareRules;
+        const auto found=rules.find(name);
+        edit=[field=wstring(key),name,rule=found!=rules.end()?found->second:vector<wstring>{}](JsonObject& config) {
+            auto items=config.GetNamedObject(field,JsonObject());
+            if (!rule.empty()) {
+                JsonArray values;
+                for (const auto& value:rule) values.Append(JsonValue::CreateStringValue(value));
+                items.SetNamedValue(name,values);
+            }
+            if (rule.empty() && items.HasKey(name)) items.Remove(name);
+            config.SetNamedValue(field,items);
+        };
+    }
+    if (key==L"commands") {
+        edit=[options=commands,name](JsonObject& config) {
+            auto choices=config.GetNamedObject(L"commands",JsonObject());
+            for (const auto& option:options) {
+                if (!name.empty() && name!=option.name) continue;
+                JsonObject saved;
+                saved.SetNamedValue(L"key",JsonValue::CreateNumberValue(option.key));
+                saved.SetNamedValue(L"hidden",JsonValue::CreateBooleanValue(option.hidden));
+                choices.SetNamedValue(option.name,saved);
+            }
+            config.SetNamedValue(L"commands",choices);
+        };
+    }
+    if (!edit && !editTags && key!=L"views") {
+        JsonObject config;
+        if (key==L"language")
+            config.SetNamedValue(L"language",JsonValue::CreateStringValue(languageCodes[int(preference())]));
+        if (key==L"folderSizes")
+            config.SetNamedValue(L"folderSizes",JsonValue::CreateNumberValue(int(sizeMode)));
+        const auto flag=[&](std::wstring_view field,bool value) {
+            if (key==field) config.SetNamedValue(field,JsonValue::CreateBooleanValue(value));
+        };
+        flag(L"sizeHdd",sizeHdd);
+        flag(L"sizeNetwork",sizeNetwork);
+        flag(L"hidden",hidden&1);
+        flag(L"showProtected",hidden&2);
+        flag(L"extensions",extensions);
+        flag(L"compact",compact);
+        flag(L"checkItems",checkItems);
+        if (key==L"reopenWindows" || key==L"startupSpace") {
+            config.SetNamedValue(L"reopenWindows",JsonValue::CreateBooleanValue(reopenWindows));
+            config.SetNamedValue(L"startupSpace",JsonValue::CreateStringValue(startSpace));
+        }
+        flag(L"notifyTransfers",notifyTransfers);
+        if (key==L"indexExclusions") {
+            JsonArray rules;
+            for (const auto& rule:indexExclusions) rules.Append(JsonValue::CreateStringValue(rule.c_str()));
+            config.SetNamedValue(key,rules);
+        }
+        if (key==L"newTabPath") config.SetNamedValue(key,JsonValue::CreateStringValue(newTabPath.c_str()));
+        if (key==L"theme") config.SetNamedValue(L"theme",JsonValue::CreateNumberValue(theme));
+        if (key==L"appearance") {
+            JsonObject style;
+            JsonArray values;
+            for (const int value:transparency) values.Append(JsonValue::CreateNumberValue(value));
+            style.SetNamedValue(L"transparency",values);
+            style.SetNamedValue(L"motion",JsonValue::CreateNumberValue(motionLevel));
+            style.SetNamedValue(L"accent",JsonValue::CreateNumberValue(accentIndex));
+            style.SetNamedValue(L"font",JsonValue::CreateStringValue(fontFamily));
+            style.SetNamedValue(L"wallpaper",JsonValue::CreateStringValue(wallpaperFile.c_str()));
+            config.SetNamedValue(L"appearance",style);
+        }
+        edit=[values=config.Stringify()](JsonObject& target) {
+            for (const auto& pair:JsonObject::Parse(values)) target.SetNamedValue(pair.Key(),pair.Value());
+        };
+    }
+    if (!edit && pendingViews.empty()) return;
+    if (!pendingViews.empty()) applyViews(views);
+    settingsWriter.enqueue(hwnd,std::move(edit),std::exchange(pendingViews,{}));
+    if ((key==L"reopenWindows" || key==L"startupSpace") && !reopenWindows) DeleteFileW((data/L"windows.json").c_str());
+    if (key!=L"views") InvalidateRect(hwnd,nullptr,FALSE);
 }
 
 Workspace Window::captureSpace() const {

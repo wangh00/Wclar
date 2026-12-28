@@ -44,6 +44,7 @@ class Remote {
     std::string location(const Path& path) const;
     std::string request(const std::string& url,const char* method,vector<std::string> headers={},
                         const std::string& body={},HANDLE file=nullptr,Bytes length=0,Transfer* progress=nullptr,bool* equal=nullptr);
+    void checkVersion(const Path& path,const RemoteEntry& previous);
     void change(const Path& path,const char* operation,const Path& target={});
     void listBucket(const std::string& prefix,bool recursive,const std::function<void(RemoteEntry)>& add);
     void renameObjects(const std::string& source,const std::string& destination,bool folder,const std::string& etag);
@@ -51,8 +52,8 @@ public:
     Remote(const Path& path,std::function<bool()> running,bool ask=false);
     Bytes revision() const {return profile.revision;}
     vector<RemoteEntry> list(const Path& path);
-    void fetch(const Path& path,HANDLE output,Transfer* progress=nullptr);
-    bool matches(const Path& path,HANDLE input,Bytes length);
+    void fetch(const Path& path,HANDLE output,Transfer& progress,const RemoteEntry& source,bool verify);
+    bool matches(const Path& path,HANDLE input,Bytes length,const std::string& etag);
     void put(const Path& path,HANDLE input,Bytes length,Transfer& progress,const RemoteEntry* previous=nullptr);
     void mkdir(const Path& path);
     void erase(const Path& path,bool folder);

@@ -1,6 +1,28 @@
 #include "ui/window.h"
 #include "filesystem/remote.h"
 
+struct RemoteSources {
+    struct Version {
+        FileIdentity file;
+        Bytes size;
+        FILETIME modified;
+        bool directory;
+        std::string tag;
+
+        bool operator==(const Version& other) const {
+            return file==other.file && size==other.size && directory==other.directory &&
+                   !CompareFileTime(&modified,&other.modified) && tag==other.tag;
+        }
+    };
+    std::map<Path,Version> entries;
+    std::map<Path,vector<wstring>> children;
+
+    void remember(const Path& path,const Version& version) {
+        const auto [saved,added]=entries.try_emplace(path,version);
+        if (!added && saved->second!=version) throw RemoteError{tr(Text::SourceChanged)};
+    }
+};
+
 namespace {
 using FileHandle=std::unique_ptr<void,decltype(&CloseHandle)>;
 
@@ -23,6 +45,7 @@ struct RemoteCopy {
     Remote& client;
     Transfer& transfer;
     bool retry;
+    RemoteSources sources;
     using Folder=std::map<wstring,RemoteEntry>;
     std::map<Path,Folder> folders;
 
@@ -73,12 +96,18 @@ struct RemoteCopy {
         const auto& local=upload?source:target;
         const auto& remote=upload?target:source;
         const LocalInfo info(local);
+        FileIdentity localFile;
+        if (upload && !expected) {
+            if (!identity(local,localFile.volume,localFile.id)) throw RemoteError{tr(Text::SourceChanged)};
+            sources.remember(source,{localFile,info.size(),info.data.ftLastWriteTime,info.directory()});
+        }
         const auto item=find(remote);
         if ((upload && !info.exists) || (!upload && !item)) throw RemoteError{tr(Text::SourceChanged)};
         const bool folder=upload?info.directory():item->directory();
         const bool exists=upload?item!=nullptr:info.exists;
         const auto size=upload?info.size():item->size;
         const bool replace=expected && expected->replace;
+        if (!upload && !expected) sources.remember(source,{{},size,item->modified,folder,item->etag});
         if (expected) {
             if (!folder && !upload && expected->remoteTag!=item->etag) throw RemoteError{tr(Text::SyncChanged)};
             const auto modified=upload?info.data.ftLastWriteTime:item->modified;
@@ -95,15 +124,31 @@ struct RemoteCopy {
         if (folder) {
             ensureFolder(target);
             if (expected) return;
-            if (upload) {
-                std::error_code ec;
-                std::filesystem::directory_iterator it(source,ec);
-                for (;!ec && it!=std::filesystem::directory_iterator{};it.increment(ec))
-                    copy(it->path(),target/it->path().filename(),nullptr);
-                if (ec) throw RemoteError{errorText(ec.value())};
-                return;
+            // Retry the original directory listing, including children after the interrupted file.
+            auto saved=sources.children.find(source);
+            if (saved==sources.children.end()) {
+                vector<wstring> names;
+                if (upload) {
+                    std::error_code ec;
+                    std::filesystem::directory_iterator it(source,ec);
+                    for (;!ec && it!=std::filesystem::directory_iterator{};it.increment(ec)) {
+                        if (!transfer.proceed()) throw RemoteError{tr(Text::Cancelled)};
+                        names.push_back(it->path().filename().native());
+                    }
+                    if (ec) throw RemoteError{errorText(ec.value())};
+                }
+                if (!upload) {
+                    const auto& children=listing(source);
+                    names.reserve(children.size());
+                    for (const auto& [key,child]:children) {
+                        if (!transfer.proceed()) throw RemoteError{tr(Text::Cancelled)};
+                        names.push_back(child.name);
+                        sources.remember(source/child.name,{{},child.size,child.modified,child.directory(),child.etag});
+                    }
+                }
+                saved=sources.children.emplace(source,std::move(names)).first;
             }
-            for (const auto& [key,child]:listing(source)) copy(source/child.name,target/child.name,nullptr);
+            for (const auto& name:saved->second) copy(source/name,target/name,nullptr);
             return;
         }
         if (exists && !replace && (!retry || item->directory() || info.directory() || item->size!=info.size()))
@@ -114,15 +159,18 @@ struct RemoteCopy {
                                          FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
             if (input==INVALID_HANDLE_VALUE) throw RemoteError{errorText(GetLastError())};
             FileHandle handle(input,CloseHandle);
-            if (upload && expected) {
+            if (upload) {
+                const auto& file=expected?expected->sourceFile:localFile;
                 BY_HANDLE_FILE_INFORMATION opened{};
                 if (!GetFileInformationByHandle(input,&opened) ||
-                    opened.dwVolumeSerialNumber!=expected->sourceFile.volume ||
-                    ((Bytes(opened.nFileIndexHigh)<<32)|opened.nFileIndexLow)!=expected->sourceFile.id)
-                    throw RemoteError{tr(Text::SyncChanged)};
+                    opened.dwVolumeSerialNumber!=file.volume ||
+                    ((Bytes(opened.nFileIndexHigh)<<32)|opened.nFileIndexLow)!=file.id ||
+                    ((Bytes(opened.nFileSizeHigh)<<32)|opened.nFileSizeLow)!=size ||
+                    CompareFileTime(&opened.ftLastWriteTime,&info.data.ftLastWriteTime))
+                    throw RemoteError{tr(expected?Text::SyncChanged:Text::SourceChanged)};
             }
             if (exists && !replace) {
-                if (!client.matches(remote,input,size)) throw RemoteError{tr(Text::NameTaken)+target.native()};
+                if (!client.matches(remote,input,size,item->etag)) throw RemoteError{tr(Text::NameTaken)+target.native()};
                 transfer.bytes+=size;
                 return;
             }
@@ -142,7 +190,7 @@ struct RemoteCopy {
             ~Pending(){if (!path.empty()) DeleteFileW(path.c_str());}
         } cleanup{pending};
         FileHandle handle(output,CloseHandle);
-        client.fetch(remote,output,&transfer);
+        client.fetch(remote,output,transfer,*item,expected || retry);
         LARGE_INTEGER received;
         if (!GetFileSizeEx(output,&received) || Bytes(received.QuadPart)!=size) throw RemoteError{errorText(ERROR_HANDLE_EOF)};
         if (item->modified.dwHighDateTime) SetFileTime(output,nullptr,nullptr,&item->modified);
@@ -201,16 +249,20 @@ void remoteTransfer(const Job& job,Transfer& transfer) {
     try {
         Remote client(isRemote(job.target)?job.target:job.sources.front(),[&]{return transfer.proceed();});
         if (job.remoteRevision && client.revision()!=job.remoteRevision) throw RemoteError{tr(Text::RemoteChanged)};
-        RemoteCopy copy{client,transfer,job.retryRemote};
+        RemoteCopy copy{client,transfer,!job.remoteRetries.empty()};
         for (size_t i=0;i<job.sources.size() && transfer.proceed();++i) {
             auto& row=transfer.results[i];
+            if (copy.retry) copy.sources=std::move(*job.remoteRetries[i]);
             try {
                 copy.run(job,i,row);
                 row.state=Text::Completed;
+                copy.sources={};
             } catch (const RemoteError& error) {
                 row.detail=error.message;
                 if (transfer.cancelled) break;
                 row.state=Text::Failed;
+                if (!copy.sources.entries.empty())
+                    row.remoteSources=std::make_shared<RemoteSources>(std::move(copy.sources));
             }
             ++transfer.done;
             ++transfer.completedWork;

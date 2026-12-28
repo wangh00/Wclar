@@ -217,7 +217,7 @@ DWORD readFolder(Analysis& job,const Path& folder,size_t& skipped,Visit visit,Sp
         return code;
     }
     do {
-        if (job.cancelled) break;
+        if (job.cancelled || job.interrupted) break;
         if (!wcscmp(data.cFileName,L".") || !wcscmp(data.cFileName,L"..")) continue;
         const auto flags=data.dwFileAttributes;
         if (visibilityOf(flags)&~job.hidden) continue;
@@ -397,8 +397,11 @@ void compareTrees(Analysis& job,vector<BYTE>& buffers) {
         if (remote && row.size==size) {
             Reader local(remoteLeft?path:row.path,size,remoteLeft?row.rightFile:row.leftFile);
             row.difference=Difference::Unreadable;
-            if (local.file!=INVALID_HANDLE_VALUE)
-                row.difference=remote->matches(remoteLeft?row.path:path,local.file,size)?Difference::Equal:Difference::Content;
+            if (local.file==INVALID_HANDLE_VALUE) return;
+            const auto& source=remoteLeft?row.path:path;
+            const auto tag=job.remoteTags.find(source);
+            const bool equal=remote->matches(source,local.file,size,tag==job.remoteTags.end()?"":tag->second);
+            row.difference=equal?Difference::Equal:Difference::Content;
             return;
         }
         row.difference=row.size!=size ? Difference::Content : compareFiles(row,job,buffers);
@@ -437,7 +440,7 @@ void Analysis::measure(const Path& startFolder,SpaceUpdate& update,const std::fu
         last=now;
         send();
     };
-    while (!stack.empty() && !cancelled) {
+    while (!stack.empty() && !cancelled && !interrupted) {
         const auto current=std::move(stack.back());
         stack.pop_back();
         const auto& folder=current.path;

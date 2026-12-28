@@ -99,7 +99,11 @@ Indexed search matches **names**, including full pinyin and initials for simplif
 
 Indexed and recursive searches apply column filters to all matches before showing the first 10,000 in the selected sort order. **Load more** shows another 10,000 and reuses cached matches when available. Saving the workspace also saves how many results you loaded.
 
-In **Settings → Search**, exclude folder names or full paths from the index, such as `node_modules;.git;D:\Cache`. **Index cache** shows disk usage and lets you remove stale or invalid indexes or clear all saved indexes. The default limit is 512 MiB, adjustable from 128 to 2,048 MiB. Wclar removes indexes unused for 30 days and evicts older entries first when the cache exceeds the limit. A simple name query can show similar names if there are no direct matches. Start with `'` to disable that fallback.
+Open **Settings → Search → Index management** to check disk usage, rebuild the current scope or clear saved indexes. Wclar adjusts the cache budget to available disk space and index size. It removes invalid indexes and those unused for 30 days, then evicts older entries first as needed.
+
+**Excluded folders** starts empty. Add a name such as `node_modules` to skip every folder with that name, or choose a folder such as `D:\Cache` to skip just that tree. You can also add common development folders, remove individual rules or reset to defaults. Changes take effect when you leave the page.
+
+A simple name query can show similar names if there are no direct matches. Start with `'` to disable that fallback.
 
 **Search file contents.** In the current folder, press **Ctrl+K** and type `content:"connection timeout" ext:log,txt`. Details view highlights the matching phrase beside each filename. For the search form, press **Ctrl+Shift+F** and enter a phrase in **Contents**. Try `connection timeout` with extensions `log,txt`. Wclar reads plain text in chunks, ignores case and skips links and online-only files. It does not index file contents. Press **Esc** to stop.
 

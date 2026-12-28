@@ -6,7 +6,7 @@
 #include <wrl/client.h>
 
 constexpr Text tagNames[]{Text::TagRed,Text::TagOrange,Text::TagYellow,Text::TagGreen,
-                          Text::TagBlue,Text::TagPurple,Text::TagGray,Text::AllTags};
+                          Text::Blue,Text::Purple,Text::TagGray,Text::AllTags};
 constexpr int allTags=int(std::size(tagNames))-1;
 constexpr UINT tagMenuBase=720;
 struct PathOrder {
@@ -68,7 +68,7 @@ inline constexpr auto defaultCommands=std::to_array<CommandOption>({
     {NewFile,Text::NewFile,L"newFile"},
     {Rename,Text::Rename,L"rename",VK_F2},
     {Preview,Text::QuickPreview,L"preview",MAKEWORD('P',HOTKEYF_ALT)},
-    {InfoPane,Text::InfoPane,L"details",MAKEWORD('P',HOTKEYF_ALT|HOTKEYF_SHIFT)},
+    {InfoPane,Text::Details,L"details",MAKEWORD('P',HOTKEYF_ALT|HOTKEYF_SHIFT)},
     {Properties,Text::Properties,L"properties",MAKEWORD(VK_RETURN,HOTKEYF_ALT)},
     {Reveal,Text::Reveal,L"reveal"},
     {ShareFiles,Text::ShareFiles,L"share"},
@@ -157,7 +157,7 @@ struct Pane {
     Path renameNew;
     Bytes selectionBytes=0;
     int counted=0, lastCounted=-1;
-    bool incomplete=false;
+    unsigned missingSizes=0, measurableSizes=0;
     void countSelection(bool restart);
     vector<int> groupRows;
     HIMAGELIST gridImages{};
@@ -177,6 +177,9 @@ struct Pane {
     std::shared_ptr<Scan> scan;
     std::shared_ptr<Analysis> sizing;
     bool manualSize=false, verifySizes=false;
+    SizeWork sizeWork=SizeWork::Automatic;
+    size_t sortCursor=0;
+    bool keepSizeTop=false;
     size_t lastSizeRow=0;
     ULONGLONG nextExpiry=0;
     std::shared_ptr<FastSearch> engine;
@@ -221,7 +224,7 @@ struct PlaceItem {
     Path path;
 };
 
-constexpr UINT PlanReady=WM_APP+34;
+constexpr UINT PlanReady=WM_APP+34, SettingsFailed=WM_APP+35;
 constexpr UINT NetworkReady=WM_APP+30, PinsReady=WM_APP+31;
 constexpr UINT ViewChanged=WM_APP+32, FileActionDone=WM_APP+33;
 constexpr UINT SettingsChanged=WM_APP+26, TagRenamed=WM_APP+28, TagsReviewed=WM_APP+29;
@@ -340,6 +343,7 @@ struct FolderSync {
 
 struct Transfer;
 struct TransferPlan;
+struct RemoteSources;
 struct Job {
     Command action;
     vector<Path> sources;
@@ -357,7 +361,7 @@ struct Job {
     Path archiveMember;
     std::shared_ptr<FolderSync> sync;
     Bytes remoteRevision=0;
-    bool retryRemote=false;
+    vector<std::shared_ptr<RemoteSources>> remoteRetries;
     bool started=false;
     std::shared_ptr<Transfer> progress;
     std::shared_ptr<TransferPlan> plan;
@@ -378,6 +382,7 @@ struct Result {
         Bytes remoteRevision;
     };
     std::shared_ptr<const Retry> retry;
+    std::shared_ptr<RemoteSources> remoteSources;
     DWORD volume=0;
     Bytes id=0;
     enum Outcome { Success, Skipped, Failure };
@@ -542,7 +547,7 @@ struct Window {
     bool computerExpanded=false;
     bool tagsExpanded=true;
     int computerScroll=0, computerMaxScroll=0;
-    vector<Path> pins, crumbChoices, addresses;
+    vector<Path> pins, savedPins, crumbChoices, addresses;
     int menuTab=0;
     void moveTab(int side,int index,Window* target,int to);
     void tabAction(int action);
@@ -567,7 +572,8 @@ struct Window {
     std::map<Path,FolderView,PathOrder> pendingViews;
     void applyViews(const std::map<Path,FolderView,PathOrder>& previous);
     void saveView(Pane* changed=nullptr);
-    void flushViews();
+    void flushViews(bool wait=false);
+    void settingsFailed();
     void openTab(Path path);
     void crumbMenu(int side,int index);
     unsigned crumbGeneration=0;
@@ -593,7 +599,7 @@ struct Window {
     void compareOptions();
     wstring startSpace;
     Path newTabPath;
-    wstring indexExclusions;
+    vector<Path> indexExclusions;
     bool paired=false;
     Path pairRoot[2], following[2];
     void followPane();
@@ -679,6 +685,7 @@ struct Window {
     bool closingTab=false;
     wstring closingName;
     int motionLevel=2,accentIndex=0;
+    wstring fontFamily;
     COLORREF selectionTint() const;
     void setMotion();
     void switchPane(int side);
@@ -698,6 +705,8 @@ struct Window {
     RECT backdropLayout{};
     bool backdropHome=false;
     vector<RGBQUAD> backdropPixels;
+    vector<RGBQUAD> alternateBackdrop;
+    bool untintedBackdrop=false;
     Path wallpaperFile;
     std::shared_ptr<PreviewData> wallpaper;
     static constexpr std::array<int,3> defaultTransparency{65,75,18};
@@ -757,6 +766,7 @@ struct Window {
     Tab& tab() { return pane().current(); }
     void create(const Path& initial,const Tab* detached);
     void setFonts();
+    void prepareAddress(int side);
     void layout();
     void paint(HDC dc);
     void button(HDC dc, RECT r, Command cmd, int side, int index, const wstring& icon,
@@ -841,9 +851,10 @@ struct Window {
     void loadSettings(bool refreshSettings=false);
     void settings();
     void editQuickAccess();
-    auto pinAt(const Path& path) const {
-        return std::ranges::find_if(pins,[&](const Path& pin){return !_wcsicmp(pin.c_str(),path.c_str());});
+    static auto pinAt(const vector<Path>& paths,const Path& path) {
+        return std::ranges::find_if(paths,[&](const Path& pin){return !_wcsicmp(pin.c_str(),path.c_str());});
     }
+    auto pinAt(const Path& path) const { return pinAt(pins,path); }
     auto placeAt(const Path& path) const {
         return std::ranges::find_if(places,[&](const PlaceItem& place){return !_wcsicmp(place.path.c_str(),path.c_str());});
     }

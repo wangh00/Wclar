@@ -455,7 +455,7 @@ void Window::menu(POINT point,bool context) {
     popup.divider();
     popup.add(NewWindow,tr(Text::NewWindow),L"\uE78B",L"Ctrl+N");
     auto& view=popup.group(tr(Text::View),L"\uE890");
-    constexpr Text layouts[]{Text::DetailsView,Text::ViewSmall,Text::ViewMedium,Text::ViewLarge,
+    constexpr Text layouts[]{Text::Details,Text::ViewSmall,Text::ViewMedium,Text::ViewLarge,
                              Text::ViewExtra,Text::ViewList,Text::ViewTiles,Text::ViewContent};
     constexpr int shortcuts[]{6,4,3,2,1,5,7,8};
     for (int i=0;i<int(std::size(layouts));++i)
@@ -486,7 +486,7 @@ void Window::menu(POINT point,bool context) {
     view.add(CheckItems,tr(Text::CheckItems),L"\uE73A",L"",checkItems);
     view.add(InvertSelection,tr(Text::Invert),L"\uE8B3");
     view.add(SelectNone,tr(Text::SelectNone),L"\uE711");
-    view.add(InfoPane,tr(Text::InfoPane),L"\uE946",L"",preview && infoPane);
+    view.add(InfoPane,tr(Text::Details),L"\uE946",L"",preview && infoPane);
     view.divider();
     view.add(Hidden,tr(Text::ShowHidden),L"\uE7B3",L"",hidden&HiddenFiles);
     view.add(ShowProtected,tr(Text::ShowProtected),L"\uE7B3",L"",hidden&ProtectedFiles);
@@ -1110,6 +1110,14 @@ void Window::command(Command action,int index) {
         if (PathIsUNCServerShareW(t.path.c_str())) return openLocation(t.path.root_name());
         if (!t.path.has_relative_path()) return showTool(Tool::Computer);
         return navigate(t.path.parent_path(),false,t.path);
+    case Reindex:
+        if (t.fast) {
+            p.remember();
+            start(active,true);
+            SetFocus(p.filter);
+            return;
+        }
+        [[fallthrough]];
     case Fast: {
         t.suspended.reset();
         if (t.fast && index==-1) return navigate(t.path);
@@ -1131,7 +1139,7 @@ void Window::command(Command action,int index) {
         t.selection.clear();
         t.top.clear();
         p.stop();
-        start(active);
+        start(active,action==Reindex);
         SetFocus(p.filter);
         SendMessageW(p.filter,EM_SETSEL,0,-1);
         return;
@@ -1140,12 +1148,7 @@ void Window::command(Command action,int index) {
     case SearchHelp:
         MessageBoxW(hwnd,tr(Text::SyntaxHelp),tr(Text::QuickSearch),MB_OK);
         return;
-    case Reindex:
-        p.remember();
-        start(active,true);
-        SetFocus(p.filter);
-        return;
-    case MeasureFolder: measureSizes(active,SizeWork::Manual); return;
+    case MeasureFolder: measureSizes(active,index==1?SizeWork::Missing:SizeWork::Manual); return;
     case Refresh:
         scheduleTags();
         invalidateIcons();

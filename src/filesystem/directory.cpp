@@ -189,6 +189,7 @@ void readDirectory(HWND window, int side, std::shared_ptr<Scan> scan, Path root,
     scan->watchingSizes=watch.active && watch.recursive;
     const bool local=!recursive && !scan->network && GetDriveTypeW(root.root_path().c_str())==DRIVE_FIXED;
     scan->localSizes=local && !scan->sizeCache.empty();
+    scan->fastSizes=scan->localSizes && !diskReadGate(root);
     std::unordered_set<wstring> extensions;
     for (auto& c : query.extensions)
         if (wcschr(L",;，；|", c)) c = L' ';
@@ -244,22 +245,29 @@ void readDirectory(HWND window, int side, std::shared_ptr<Scan> scan, Path root,
         bool hit=false;
     };
     vector<Candidate> candidates;
-    const auto searchBatch=[&] {
-        std::atomic_size_t next=0;
-        const auto read=[&] {
-            while (!scan->stopSearch) {
-                const auto index=next.fetch_add(1);
-                if (index>=candidates.size()) return;
-                auto& file=candidates[index];
-                file.hit=containsText(file.entry,query.content,*scan,file.skipped);
-            }
-        };
-        {
-            std::jthread workers[2];
-            if (candidates.size()>=8)
-                for (auto& worker:workers) worker=std::jthread(read);
-            read();
+    std::atomic_size_t nextCandidate=0;
+    auto readContent=[&] {
+        while (!scan->stopSearch) {
+            const auto index=nextCandidate.fetch_add(1,std::memory_order_relaxed);
+            if (index>=candidates.size()) return;
+            auto& file=candidates[index];
+            file.hit=containsText(file.entry,query.content,*scan,file.skipped);
         }
+    };
+    const auto callback=[](PTP_CALLBACK_INSTANCE,void* context,PTP_WORK) {
+        (*static_cast<decltype(readContent)*>(context))();
+    };
+    const std::unique_ptr<TP_WORK,decltype(&CloseThreadpoolWork)> workers(
+        parallel?CreateThreadpoolWork(callback,&readContent,nullptr):nullptr,CloseThreadpoolWork);
+    const auto searchBatch=[&] {
+        nextCandidate=0;
+        const bool concurrent=workers && candidates.size()>=8;
+        if (concurrent) {
+            SubmitThreadpoolWork(workers.get());
+            SubmitThreadpoolWork(workers.get());
+        }
+        readContent();
+        if (concurrent) WaitForThreadpoolWorkCallbacks(workers.get(),FALSE);
         // Pagination and column metadata stay on the enumerating thread in directory order.
         for (auto& file:candidates) {
             skipped+=file.skipped;
@@ -663,6 +671,7 @@ bool sortRows(vector<const Entry*>& rows,int column,bool descending,HANDLE cance
             keys.reserve(last-first);
             data.reserve((last-first)*48);
             for (auto it=first;it!=last;++it) {
+                if ((keys.size()&511)==0 && WaitForSingleObject(cancelled,0)==WAIT_OBJECT_0) return;
                 const auto offset=data.size();
                 data.resize(offset+128);
                 const auto size=LCMapStringEx(LOCALE_NAME_USER_DEFAULT,LCMAP_SORTKEY|SORT_DIGITSASNUMBERS|NORM_IGNORECASE,

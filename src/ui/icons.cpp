@@ -208,6 +208,7 @@ void Window::applyIcons() {
     clearListFrame();
     for (const auto list:{panes[0].list,panes[1].list,results}) {
         if (!IsWindowVisible(list)) continue;
+        if (list==enteringList && reveal.duration) continue;
         RECT area;
         GetClientRect(list,&area);
         area.right=px(38);

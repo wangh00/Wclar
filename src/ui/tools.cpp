@@ -153,7 +153,7 @@ void Window::showTool(Tool next,Path left,Path right) {
             SetFocus(hwnd);
             return;
         }
-        layout();
+        panes[0].width=0;
         for (int i=0;i<=int(dual);++i) {
             panes[i].entering=true;
             start(i);

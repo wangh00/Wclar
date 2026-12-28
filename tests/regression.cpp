@@ -63,6 +63,95 @@ static bool regression(const Path& base) {
     window.jobs.clear();
     Window::liveWindows.clear();
 
+    window.places.push_back({Text::Home,{},base});
+    second.places=window.places;
+    second.hwnd=window.hwnd;
+    const auto mutex=CreateMutexW(nullptr,FALSE,L"Local\\Wclar.Settings");
+    CHECK(WaitForSingleObject(mutex,2000)==WAIT_OBJECT_0);
+    const auto started=GetTickCount64();
+    window.pendingViews[left].sort=2;
+    window.flushViews();
+    Sleep(80);
+    second.pendingViews[right].grid=3;
+    second.flushViews();
+    window.pendingViews[left].sort=4;
+    window.compact=true;
+    window.saveSettings(L"compact");
+    second.saveSettings(L"addresses",right.native());
+    window.saveSettings(L"addresses",left.native());
+    window.saveSettings(L"tags",{},[&] {
+        window.tags[source].push_back({1});
+        return true;
+    });
+    second.saveSettings(L"tags",{},[&] {
+        second.tags[source].push_back({2});
+        return true;
+    });
+    CHECK(GetTickCount64()-started<1500 && !fs::exists(base/L"settings.json"));
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    window.flushViews(true);
+    second.loadSettings();
+    CHECK(second.configError.empty() && second.compact && second.views.at(left).sort==4);
+    CHECK(second.views.at(right).grid==3 && second.tags.at(source).front().mask==3);
+    CHECK(second.addresses.size()==2 && second.addresses[0]==left && second.addresses[1]==right);
+    CHECK(!fs::exists(base/L"settings.tmp"));
+    window.loadSettings();
+    window.saveSettings(L"tags",{},[&] {
+        window.tags[source].front().mask=2;
+        return true;
+    });
+    second.saveSettings(L"tags",{},[&] {
+        second.tags[source].front().mask=7;
+        return true;
+    });
+    window.pins.push_back(left);
+    window.saveSettings(L"pins",left.native());
+    second.pins.push_back(right);
+    second.saveSettings(L"pins",right.native());
+    second.flushViews(true);
+    window.loadSettings();
+    CHECK(window.tags.at(source).front().mask==6);
+    CHECK(window.pins.size()==3 && window.pins[1]==left && window.pins[2]==right);
+    window.togglePin(base/L"LEFT");
+    window.flushViews(true);
+    window.loadSettings();
+    CHECK(window.pinAt(left)==window.pins.end() && window.pinAt(right)!=window.pins.end());
+
+    const auto locked=CreateFileW((base/L"settings.tmp").c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+    CHECK(locked!=INVALID_HANDLE_VALUE);
+    window.pendingViews[left].sort=1;
+    window.pendingViews[right].sort=2;
+    window.compact=false;
+    window.saveSettings(L"compact");
+    MSG failed{};
+    const auto timeout=GetTickCount64()+5000;
+    while (GetTickCount64()<timeout && !PeekMessageW(&failed,window.hwnd,SettingsFailed,SettingsFailed,PM_REMOVE))
+        Sleep(5);
+    CloseHandle(locked);
+    CHECK(failed.message==SettingsFailed);
+    second.pendingViews[left].sort=3;
+    second.checkItems=true;
+    second.saveSettings(L"checkItems");
+    second.flushViews(true);
+    window.loadSettings();
+    CHECK(!window.compact && window.checkItems);
+    CHECK(window.views.at(left).sort==3 && window.views.at(right).sort==2);
+    std::ofstream(base/L"settings.json")<<R"({"hidden":false,"extensions":true,"compact":false,"pins":[],"workspaces":[],)"
+        <<R"("indexLimitMiB":128,"indexExclusions":" node_modules ; ; D:\\Cache\\ "})";
+    window.loadSettings();
+    CHECK(window.configError.empty() && window.indexExclusions.size()==2);
+    CHECK(window.indexExclusions[0]==L"node_modules" && window.indexExclusions[1]==L"D:\\Cache");
+    window.indexExclusions.push_back(right/L"build;test");
+    window.saveSettings(L"indexExclusions");
+    window.flushViews(true);
+    second.loadSettings();
+    CHECK(second.indexExclusions==window.indexExclusions);
+    Catalog exclusions{base};
+    exclusions.exclusions=second.indexExclusions;
+    CHECK(exclusions.skips(left/L"NODE_MODULES") && exclusions.skips(right/L"build;test"/L"child"));
+    CHECK(!exclusions.skips(left/L"build;test") && !exclusions.skips(right/L"build;test2"));
+
     const auto another=left/L"other.txt";
     std::ofstream(another)<<"other";
     Job batch{Copy,{},right};
@@ -155,14 +244,46 @@ static bool regression(const Path& base) {
     CHECK(resolved.limited && resolved.order.size()==2);
     CHECK(resolved.order[0]->name==L"2.txt" && resolved.order[1]->name==L"10.txt");
     CHECK(resolved.order[0]->size==18 && resolved.order[1]->modified.dwHighDateTime);
+    CHECK(!resolved.remainder && files.scan->matches && files.scan->matches->ranked.size()==2);
+    files.scan->resultLimit=3;
+    const auto complete=files.scan->matches->page(files,stop);
+    CHECK(!complete.limited && complete.order.size()==3 && complete.order[2]->name==L"report.txt");
     files.text=L"size:4b";
     const auto sized=findNames(disk,files,stop);
     CHECK(sized.order.size()==1 && sized.order.front()->name==source.filename());
 
+    for (int n=0;n<400;++n) names.add(L"0-missing"+to_wstring(n)+L".txt",0,ULLONG_MAX,{});
+    for (int n=11;n<=250;++n) names.add(to_wstring(n)+L".txt",0,ULLONG_MAX,{});
+    files.text=L"*.txt";
+    files.scan->resultLimit=8;
+    const auto refill=findNames(disk,files,stop);
+    CHECK(refill.limited && refill.order.size()==8 && refill.order[7]->name==L"16.txt");
+    fs::remove(left/L"2.txt");
+    std::ofstream(left/L"10.txt")<<"new";
+    files.scan->resultLimit=12;
+    files.scan->lookahead=12;
+    const auto refreshed=files.scan->matches->page(files,stop);
+    CHECK(refreshed.limited && refreshed.order.size()==12);
+    CHECK(refreshed.order.front()->size==3);
+    for (size_t i=0;i<refreshed.order.size();++i) CHECK(refreshed.order[i]->name==to_wstring(i+10)+L".txt");
+    files.scan->resultLimit=300;
+    const auto restored=files.scan->matches->page(files,stop);
+    CHECK(!restored.limited && restored.order.size()==242 && restored.order.back()->name==L"report.txt");
+
+    disk.emplace_back(right).folders.emplace_back(right).add(L"1.txt",FILE_ATTRIBUTE_NORMAL,42,{});
+    files.scan->resultLimit=2;
+    const auto mixedDrives=findNames(disk,files,stop);
+    CHECK(mixedDrives.order.size()==2 && mixedDrives.order.front()->size==42 && files.scan->matches);
+    files.scan->resultLimit=3;
+    const auto mixedPage=files.scan->matches->page(files,stop);
+    CHECK(mixedPage.order.size()==3 && mixedPage.order.front()->size==42 && mixedPage.order[1]->size==3);
+
     vector<Catalog> large{Catalog{base}};
     auto& many=large.front().folders.emplace_back(base);
+    FILETIME today;
+    GetSystemTimeAsFileTime(&today);
     for (int n=270003;n>0;--n)
-        many.add(L"sample-"+to_wstring(n)+L".dat",FILE_ATTRIBUTE_NORMAL,n,{});
+        many.add(L"sample-"+to_wstring(n)+L".dat",FILE_ATTRIBUTE_NORMAL,n,n%2?today:FILETIME{});
     NarrowSearch previous;
     SearchRequest broad{std::make_shared<Scan>(),L"sample",0,false,0};
     FastSearch::Client client{nullptr,window.hwnd,0,broad,true};
@@ -191,6 +312,12 @@ static bool regression(const Path& base) {
     broad.scan->resultLimit=12;
     const auto tail=broad.scan->matches->page(broad,stop);
     CHECK(!tail.limited && tail.order.size()==11 && tail.order.back()->size==269990);
+    broad.text=L"ext:dat size:1000b..200000b dm:today";
+    broad.descending=false;
+    broad.scan->resultLimit=searchPage;
+    const auto filtered=findNames(large,broad,stop);
+    CHECK(filtered.limited && filtered.order.size()==searchPage);
+    for (size_t i=0;i<filtered.order.size();++i) CHECK(filtered.order[i]->size==1001+2*i);
     broad.scan->cancel();
     CHECK(!findNames(large,broad,stop).finished);
 
@@ -242,6 +369,71 @@ static bool regression(const Path& base) {
     std::ofstream(cache/L"17.mfi")<<"current";
     CHECK(manageIndexes(cache,IndexAction::Measure).bytes==7);
     CHECK(manageIndexes(cache,IndexAction::Clear).bytes==0 && fs::exists(cache/L"unrelated.mfi"));
+    constexpr Bytes mib=1ULL<<20;
+    CHECK(indexBudget(2000*mib,100*mib)==100*mib);
+    CHECK(indexBudget(50000*mib,10*mib)==512*mib);
+    CHECK(indexBudget(50000*mib,640*mib)==1280*mib);
+    CHECK(indexBudget(50000*mib,1500*mib)==2048*mib);
+    fs::create_directory(left/L"node_modules");
+    std::ofstream(left/L"node_modules"/L"report-copy.txt")<<"excluded";
+    const auto engine=FastSearch::acquire(cache/L"unrelated.mfi",{left},window.indexExclusions);
+    const auto scan=std::make_shared<Scan>();
+    cacheWriter=true;
+    engine->submit(&window.panes[0],window.hwnd,0,{scan,L"report",0,false,0},true);
+    bool memoryOnly=false;
+    const auto deadline=GetTickCount64()+15000;
+    while (!memoryOnly && GetTickCount64()<deadline) {
+        Sleep(10);
+        std::lock_guard guard(scan->lock);
+        for (const auto& item:scan->pending)
+            if (item.finished && item.order.size()==1 && item.status.find(tr(Text::MemoryOnly))!=wstring::npos)
+                memoryOnly=true;
+        scan->pending.clear();
+        scan->space.notify_one();
+    }
+    scan->cancel();
+    engine->detach(&window.panes[0]);
+    while (engine.use_count()>1 && GetTickCount64()<deadline) Sleep(10);
+    cacheWriter=false;
+    CHECK(memoryOnly && engine.use_count()==1 && manageIndexes(cache,IndexAction::Measure).bytes==0);
+
+    const auto a=base/L"folder-a",b=base/L"folder-b";
+    fs::create_directory(a);
+    fs::create_directories(b/L"child");
+    std::ofstream(a/L"one")<<"123";
+    std::ofstream(b/L"child"/L"two")<<"12345";
+    FolderSizes sizes;
+    sizes.open(base);
+    sizes.transfer(true);
+    const auto submit=[&](SizeWork work) {
+        auto job=std::make_shared<Analysis>();
+        job->tool=Tool::Browse;
+        job->root=base;
+        job->hidden=0;
+        job->rows={{a},{b}};
+        sizes.submit({job,SizeMode::Automatic,true,false,work,-1});
+        return job;
+    };
+    const auto background=submit(SizeWork::Sort);
+    const auto selected=submit(SizeWork::Selection);
+    const auto peer=submit(SizeWork::Selection);
+    sizes.transfer(false);
+    const auto wait=[](const auto& job) {
+        const auto end=GetTickCount64()+5000;
+        while (!job->ready && GetTickCount64()<end) Sleep(5);
+        return job->ready.load();
+    };
+    CHECK(wait(background) && wait(selected) && wait(peer));
+    CHECK(selected->checked==2 && !peer->checked && !background->checked);
+    CHECK(sizes.get(a,0).bytes==3 && sizes.get(b,0).bytes==5 && !sizes.get(a,HiddenFiles).measured);
+    sizes.invalidate(b/L"child"/L"two");
+    const auto stale=sizes.get(b,0);
+    CHECK(stale.bytes==5 && !stale.currentAt(GetTickCount64(),0));
+    std::ofstream(b/L"child"/L"two")<<"1234567";
+    const auto missingOnly=submit(SizeWork::Missing);
+    CHECK(wait(missingOnly) && missingOnly->checked==1 && sizes.get(b,0).bytes==7);
+    sizes.invalidate(b,true);
+    CHECK(!sizes.get(b,0).measured && sizes.get(a,0).measured>1);
     DestroyWindow(window.hwnd);
     return true;
 }
@@ -255,6 +447,6 @@ int wmain() {
     fs::remove_all(base);
     OleUninitialize();
     if (!passed) return 1;
-    std::puts("Passed: synchronization, cancellation, multi-window conflicts, retry, undo/redo, content search, parallel matching, MFT attributes, pagination and cleanup");
+    std::puts("Passed: synchronization, cancellation, multi-window conflicts, retry, undo/redo, content search, parallel matching, MFT refill, filtered pagination, settings merging, index limits and cleanup, folder size priorities, deduplication and refill");
     return 0;
 }

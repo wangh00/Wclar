@@ -1,8 +1,10 @@
 #include "glass.h"
+#include "filesystem/remote.h"
 #include "app/update.h"
 #include "ids.h"
 #include <windowsx.h>
 #include <commdlg.h>
+#include <dlgs.h>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -10,6 +12,7 @@ namespace {
 constexpr int presets[]{0,1,7,30};
 constexpr int fields[]{ID_NAME,ID_TYPES,ID_MIN,ID_MAX,ID_DAYS,ID_QUERY_CONTENT};
 constexpr Text regions[]{Text::SideBar,Text::TopBar,Text::MainArea};
+constexpr LPCWSTR developerFolders[]{L"node_modules",L".git",L"__pycache__",L".pnpm-store",L".cache",L"target"};
 
 wstring skipReason(const SkippedPath& item) {
     if (item.tag==IO_REPARSE_TAG_SYMLINK) return tr(Text::SkipSymlink);
@@ -92,7 +95,7 @@ struct SkipList {
         ListView_SetItemCountEx(list,int(rows.size()),LVSICF_NOSCROLL);
         InvalidateRect(list,nullptr,FALSE);
         SetDlgItemTextW(dialog,ID_SKIP_ALL,(tr(Text::All)+wstring(L"  ")+to_wstring(job.skipped)).c_str());
-        SetDlgItemTextW(dialog,ID_SKIP_ERRORS,(tr(Text::SkipErrors)+wstring(L"  ")+to_wstring(job.skipped-job.links)).c_str());
+        SetDlgItemTextW(dialog,ID_SKIP_ERRORS,(tr(Text::Unreadable)+wstring(L"  ")+to_wstring(job.skipped-job.links)).c_str());
         SetDlgItemTextW(dialog,ID_SKIP_LINKS,(tr(Text::SkipLinks)+wstring(L"  ")+to_wstring(job.links)).c_str());
         changed();
     }
@@ -219,7 +222,7 @@ struct QuickList {
     }
 
     void choose(HWND dialog) {
-        const auto path=chooseFolder(dialog,tr(Text::AddQuickFolder));
+        const auto path=chooseFolder(dialog,tr(Text::AddFolder));
         if (path.empty()) return;
         const auto found=find(path);
         const auto index=found-paths.begin();
@@ -312,7 +315,7 @@ struct DialogPanel {
         if (quick) {
             SetWindowTextW(dialog,tr(Text::EditQuickAccess));
             SetDlgItemTextW(dialog,ID_QUERY_CLOSE,tr(Text::Close));
-            SetDlgItemTextW(dialog,ID_ADD_PIN,tr(Text::AddQuickFolder));
+            SetDlgItemTextW(dialog,ID_ADD_PIN,tr(Text::AddFolder));
             SetDlgItemTextW(dialog,IDCANCEL,tr(Text::Cancel));
             SetDlgItemTextW(dialog,IDOK,tr(Text::Done));
             button(ID_QUERY_CLOSE,box(377,15,410,48));
@@ -386,17 +389,32 @@ struct DialogPanel {
                 button(id,box(22,y,410,y+44));
             }
             button(ID_INDEX_CACHE,box(22,236,410,280));
-            button(ID_INDEX_SKIP,box(22,288,410,332));
-            button(ID_INDEX_RESET,box(22,340,410,384));
-            button(ID_HISTORY_PAGE,box(102,269,330,311));
+            button(ID_INDEX_BACK,box(22,15,56,49));
+            button(ID_INDEX_SKIP,box(22,178,410,222));
+            button(ID_INDEX_REBUILD,box(22,242,410,286));
+            button(ID_INDEX_CLEAR,box(22,294,410,338));
+            button(ID_INDEX_NAME,box(35,105,284,128));
+            SendDlgItemMessageW(dialog,ID_INDEX_NAME,EM_SETLIMITTEXT,255,0);
+            button(ID_INDEX_ADD,box(306,96,410,136));
+            button(ID_INDEX_FOLDER,box(22,146,212,184));
+            button(ID_INDEX_DEV,box(220,146,410,184));
+            button(ID_INDEX_LIST,box(26,222,406,382));
+            SendDlgItemMessageW(dialog,ID_INDEX_LIST,LB_SETITEMHEIGHT,0,px(32));
+            button(ID_INDEX_REMOVE,box(22,396,212,434));
+            button(ID_INDEX_RESET,box(220,396,410,434));
+            for (int id=ID_HISTORY_PAGE;id<=ID_WEBSITE;++id) {
+                const int top=269+(id-ID_HISTORY_PAGE)*52;
+                button(id,box(102,top,330,top+42));
+            }
             button(ID_MOTION,box(22,370,212,408));
             button(ID_TINT,box(220,370,410,408));
+            button(ID_UI_FONT,box(22,414,292,452));
+            button(ID_DEFAULT_FONT,box(300,414,410,452));
             button(ID_QUERY_CLOSE,box(377,15,410,48));
             const auto list=GetDlgItem(dialog,ID_COMMAND_LIST);
             SendMessageW(list,LB_SETITEMHEIGHT,0,px(34));
             MoveWindow(list,px(rail+22),px(76),px(388),px(34)*7,FALSE);
             button(ID_SHORTCUT,box(22,350,294,384));
-            SendDlgItemMessageW(dialog,ID_SHORTCUT,WM_SETFONT,reinterpret_cast<WPARAM>(owner.font),FALSE);
             button(ID_BIND,box(302,348,410,386));
             button(ID_CONTEXT,box(22,396,410,434));
             button(ID_RESET_KEYS,box(220,458,410,496));
@@ -415,7 +433,6 @@ struct DialogPanel {
             }
             button(IDOK,box(306,458,410,496));
             button(ID_UPDATE_NOTES,box(32,124,400,214));
-            SendDlgItemMessageW(dialog,ID_UPDATE_NOTES,WM_SETFONT,reinterpret_cast<WPARAM>(owner.captionFont),FALSE);
             for (int id=ID_UPDATE_OFF;id<=ID_UPDATE_ROUTE;++id) {
                 const int top=226+(id-ID_UPDATE_OFF)*32;
                 button(id,box(22,top,410,top+31));
@@ -553,10 +570,6 @@ struct DialogPanel {
     }
 
     void updateAction(int id) {
-        if (id==ID_UPDATE_HISTORY) {
-            ShellExecuteW(dialog,L"open",L"https://github.com/wangh00/Wclar/releases",nullptr,nullptr,SW_SHOWNORMAL);
-            return;
-        }
         if (id==ID_UPDATE_CHECK) {
             if (updates.busy) return updates.cancel();
             return updates.run(false,true);
@@ -617,7 +630,124 @@ struct DialogPanel {
         InvalidateRect(GetDlgItem(dialog,ID_CONTEXT),nullptr,FALSE);
     }
 
+    vector<Path> indexRules;
+    bool rulesEdited=false;
+    bool indexPage() const { return page==ID_INDEX_CACHE || page==ID_INDEX_SKIP; }
+    int section() const { return indexPage()?ID_SEARCH_PAGE:page; }
+
+    void readIndexUsage(IndexAction action) {
+        if (indexWork) return;
+        indexWork=std::make_shared<IndexWork>();
+        std::thread([work=indexWork,action,cache=Window::data/L"Index"] {
+            work->usage=manageIndexes(cache,action);
+            work->ready=true;
+        }).detach();
+        SetTimer(dialog,3,100,nullptr);
+    }
+
+    void saveIndexRules() {
+        if (!rulesEdited) return;
+        rulesEdited=false;
+        if (owner.indexExclusions==indexRules) return;
+        owner.indexExclusions=indexRules;
+        owner.saveSettings(L"indexExclusions");
+        if (owner.tool!=Tool::Browse) return;
+        for (int side=0;side<=int(owner.dual);++side)
+            if (owner.panes[side].current().fast) owner.refresh(side);
+    }
+
+    void showRules(int selection) {
+        const auto list=GetDlgItem(dialog,ID_INDEX_LIST);
+        SendMessageW(list,LB_RESETCONTENT,0,0);
+        for (const auto& rule:indexRules)
+            SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(rule.c_str()));
+        SendMessageW(list,LB_SETCURSEL,std::min(selection,int(indexRules.size())-1),0);
+        ShowWindow(list,indexRules.empty()?SW_HIDE:SW_SHOWNA);
+        EnableWindow(GetDlgItem(dialog,ID_INDEX_RESET),!indexRules.empty());
+        EnableWindow(GetDlgItem(dialog,ID_INDEX_REMOVE),!indexRules.empty());
+        InvalidateRect(dialog,nullptr,FALSE);
+    }
+
+    void editRules(int id) {
+        const auto list=GetDlgItem(dialog,ID_INDEX_LIST);
+        int selected=int(SendMessageW(list,LB_GETCURSEL,0,0));
+        const auto add=[&](const Path& path) {
+            const auto found=std::ranges::find_if(indexRules,[&](const Path& rule){
+                return !_wcsicmp(rule.c_str(),path.c_str());
+            });
+            selected=int(found-indexRules.begin());
+            if (found==indexRules.end()) indexRules.push_back(path);
+        };
+        if (id==ID_INDEX_FOLDER) {
+            const auto path=chooseFolder(dialog,tr(Text::PickPath));
+            if (path.empty()) return;
+            add(path);
+        }
+        if (id==ID_INDEX_ADD) {
+            const auto field=GetDlgItem(dialog,ID_INDEX_NAME);
+            const auto name=controlText(field);
+            if (!validName(name)) {
+                SetFocus(field);
+                return showError(dialog,tr(Text::InvalidName));
+            }
+            add(name);
+            SetWindowTextW(field,L"");
+            SetFocus(field);
+        }
+        if (id==ID_INDEX_DEV)
+            for (const auto name:developerFolders) add(name);
+        if (id==ID_INDEX_REMOVE) {
+            if (selected==LB_ERR) return;
+            indexRules.erase(indexRules.begin()+selected);
+        }
+        if (id==ID_INDEX_RESET) {
+            if (MessageBoxW(dialog,tr(Text::IndexResetAsk),tr(Text::IndexSkip),
+                            MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES) return;
+            indexRules.clear();
+        }
+        rulesEdited=true;
+        showRules(selected);
+    }
+
+    void indexControls() {
+        const bool manage=page==ID_INDEX_CACHE;
+        const bool rules=page==ID_INDEX_SKIP;
+        ShowWindow(GetDlgItem(dialog,ID_INDEX_CACHE),page==ID_SEARCH_PAGE?SW_SHOWNA:SW_HIDE);
+        ShowWindow(GetDlgItem(dialog,ID_INDEX_BACK),indexPage()?SW_SHOWNA:SW_HIDE);
+        for (int id:{ID_INDEX_SKIP,ID_INDEX_REBUILD,ID_INDEX_CLEAR})
+            ShowWindow(GetDlgItem(dialog,id),manage?SW_SHOWNA:SW_HIDE);
+        for (int id:{ID_INDEX_NAME,ID_INDEX_ADD,ID_INDEX_FOLDER,ID_INDEX_DEV,ID_INDEX_REMOVE,ID_INDEX_RESET})
+            ShowWindow(GetDlgItem(dialog,id),rules?SW_SHOWNA:SW_HIDE);
+        if (!rules) ShowWindow(GetDlgItem(dialog,ID_INDEX_LIST),SW_HIDE);
+        if (page==ID_SEARCH_PAGE) SetDlgItemTextW(dialog,ID_INDEX_CACHE,tr(Text::IndexManage));
+        if (!indexPage()) return;
+        SetWindowTextW(dialog,tr(manage?Text::IndexManage:Text::IndexSkip));
+        SetDlgItemTextW(dialog,ID_INDEX_BACK,tr(Text::IndexBack));
+        if (manage) {
+            const bool browse=owner.tool==Tool::Browse;
+            const bool fast=browse && owner.tab().fast;
+            const bool canBuild=browse && !isRemote(owner.tab().path) &&
+                !(fast && owner.pane().scan && owner.pane().scan->textQuery);
+            SetDlgItemTextW(dialog,ID_INDEX_SKIP,tr(Text::IndexSkip));
+            SetDlgItemTextW(dialog,ID_INDEX_REBUILD,tr(fast?Text::Rebuild:Text::IndexRebuildFolder));
+            SetDlgItemTextW(dialog,ID_INDEX_CLEAR,tr(Text::IndexClear));
+            EnableWindow(GetDlgItem(dialog,ID_INDEX_REBUILD),canBuild && !indexWork);
+            EnableWindow(GetDlgItem(dialog,ID_INDEX_CLEAR),!indexWork && indexUsage.bytes>0);
+            return;
+        }
+        SetDlgItemTextW(dialog,ID_INDEX_ADD,tr(Text::IndexAdd));
+        SetDlgItemTextW(dialog,ID_INDEX_FOLDER,tr(Text::AddFolder));
+        SetDlgItemTextW(dialog,ID_INDEX_DEV,tr(Text::IndexDev));
+        SetDlgItemTextW(dialog,ID_INDEX_REMOVE,tr(Text::IndexRemove));
+        SetDlgItemTextW(dialog,ID_INDEX_RESET,tr(Text::IndexReset));
+        SendDlgItemMessageW(dialog,ID_INDEX_NAME,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(tr(Text::IndexRuleHint)));
+        showRules(0);
+    }
+
     void updateSettings() {
+        for (int edit:{ID_INDEX_NAME,ID_SHORTCUT})
+            SendDlgItemMessageW(dialog,edit,WM_SETFONT,reinterpret_cast<WPARAM>(owner.font),FALSE);
+        SendDlgItemMessageW(dialog,ID_UPDATE_NOTES,WM_SETFONT,reinterpret_cast<WPARAM>(owner.captionFont),FALSE);
         const bool main=page==ID_GENERAL_PAGE;
         const bool files=page==ID_FILES_PAGE;
         const bool appearance=page==ID_APPEARANCE;
@@ -626,30 +756,28 @@ struct DialogPanel {
             SetDlgItemTextW(dialog,sections[i],tr(pages[i]));
             if (sections[i]==page) SetWindowTextW(dialog,tr(pages[i]));
         }
-        const Text links[]{Text::QuickSearch,Text::Advanced,Text::FindHelp,Text::RemoteConnections,
-                           Text::NetworkPlaces,Text::MapDrive,Text::UpdateHistory};
-        for (int id=ID_FIND_FAST;id<=ID_HISTORY_PAGE;++id) {
+        const Text links[]{Text::QuickSearch,Text::Advanced,Text::Syntax,Text::RemoteConnections,
+                           Text::NetworkPlaces,Text::MapDrive,Text::UpdateHistory,Text::AboutRepository,Text::AboutWebsite};
+        for (int id=ID_FIND_FAST;id<=ID_WEBSITE;++id) {
             const int section=id<ID_SERVERS?ID_SEARCH_PAGE:id<ID_HISTORY_PAGE?ID_NETWORK_PAGE:ID_ABOUT_PAGE;
             SetDlgItemTextW(dialog,id,tr(links[id-ID_FIND_FAST]));
             ShowWindow(GetDlgItem(dialog,id),page==section?SW_SHOWNA:SW_HIDE);
         }
         for (int id:{ID_FIND_FAST,ID_FIND_QUERY}) EnableWindow(GetDlgItem(dialog,id),owner.tool==Tool::Browse);
-        if (page==ID_SEARCH_PAGE) {
-            const auto title=wstring(tr(Text::IndexUsage))+L"    "+
-                (indexWork?L"…":formatSize(indexUsage.bytes))+L" / "+to_wstring(indexLimitMiB.load())+L" MiB";
-            SetDlgItemTextW(dialog,ID_INDEX_CACHE,title.c_str());
-        }
-        ShowWindow(GetDlgItem(dialog,ID_INDEX_CACHE),page==ID_SEARCH_PAGE?SW_SHOWNA:SW_HIDE);
-        EnableWindow(GetDlgItem(dialog,ID_INDEX_CACHE),!indexWork);
-        SetDlgItemTextW(dialog,ID_INDEX_SKIP,tr(Text::IndexSkip));
-        SetDlgItemTextW(dialog,ID_INDEX_RESET,tr(Text::IndexReset));
-        ShowWindow(GetDlgItem(dialog,ID_INDEX_SKIP),page==ID_SEARCH_PAGE?SW_SHOWNA:SW_HIDE);
-        ShowWindow(GetDlgItem(dialog,ID_INDEX_RESET),page==ID_SEARCH_PAGE && !owner.indexExclusions.empty()?SW_SHOWNA:SW_HIDE);
+        indexControls();
         const Text levels[]{Text::OffSizes,Text::MotionLow,Text::MotionNormal};
-        const Text tints[]{Text::TintSlate,Text::TintBlue,Text::TintGreen,Text::TintPurple};
+        const Text tints[]{Text::TintSlate,Text::Blue,Text::TintGreen,Text::Purple};
         SetDlgItemTextW(dialog,ID_MOTION,(wstring(tr(Text::MotionLabel))+L"   "+tr(levels[owner.motionLevel])).c_str());
         SetDlgItemTextW(dialog,ID_TINT,(wstring(tr(Text::TintLabel))+L"   "+tr(tints[owner.accentIndex])).c_str());
-        for (int id:{ID_MOTION,ID_TINT}) ShowWindow(GetDlgItem(dialog,id),appearance?SW_SHOWNA:SW_HIDE);
+        for (int id:{ID_MOTION,ID_TINT,ID_UI_FONT,ID_DEFAULT_FONT})
+            ShowWindow(GetDlgItem(dialog,id),appearance?SW_SHOWNA:SW_HIDE);
+        if (appearance) {
+            LOGFONTW current{};
+            GetObjectW(owner.font,sizeof(current),&current);
+            SetDlgItemTextW(dialog,ID_UI_FONT,(wstring(tr(Text::FontLabel))+L"   "+current.lfFaceName).c_str());
+            SetDlgItemTextW(dialog,ID_DEFAULT_FONT,tr(Text::DefaultFont));
+            EnableWindow(GetDlgItem(dialog,ID_DEFAULT_FONT),!owner.fontFamily.empty());
+        }
         for (int id=ID_COMMAND_LIST;id<=ID_RESET_KEYS;++id)
             ShowWindow(GetDlgItem(dialog,id),customize?SW_SHOWNA:SW_HIDE);
         if (customize) {
@@ -712,50 +840,31 @@ struct DialogPanel {
     }
 
     void choose(int id) {
-        if (std::ranges::find(sections,id)!=std::end(sections)) page=id;
-        if (id==ID_SIZE_PAGE) EnableWindow(GetDlgItem(dialog,ID_CLEAR_SIZE),TRUE);
-        if (id==ID_HISTORY_PAGE) return updateAction(ID_UPDATE_HISTORY);
-        if (id==ID_SEARCH_PAGE || id==ID_INDEX_CACHE) {
-            auto action=IndexAction::Measure;
-            if (id==ID_INDEX_CACHE) {
-                const auto menu=CreatePopupMenu();
-                AppendMenuW(menu,MF_STRING,1,tr(Text::IndexClean));
-                AppendMenuW(menu,MF_STRING,2,tr(Text::IndexClear));
-                AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-                for (const auto limit:indexLimits) {
-                    const auto title=wstring(tr(Text::IndexLimit))+L"  "+to_wstring(limit)+L" MiB";
-                    AppendMenuW(menu,limit==indexLimitMiB?MF_CHECKED:MF_STRING,limit,title.c_str());
-                }
-                RECT rect;
-                GetWindowRect(GetDlgItem(dialog,id),&rect);
-                const auto choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,rect.left,rect.bottom,0,dialog,nullptr);
-                DestroyMenu(menu);
-                if (!choice) return;
-                if (choice==2 && MessageBoxW(dialog,tr(Text::IndexClearAsk),tr(Text::IndexUsage),
-                    MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES) return;
-                action=choice==1?IndexAction::Clean:choice==2?IndexAction::Clear:IndexAction::Trim;
-                if (action==IndexAction::Trim) {
-                    indexLimitMiB=choice;
-                    owner.saveSettings(L"indexLimitMiB");
-                }
-            }
-            if (!indexWork) {
-                indexWork=std::make_shared<IndexWork>();
-                std::thread([work=indexWork,action,cache=Window::data/L"Index"] {
-                    work->usage=manageIndexes(cache,action);
-                    work->ready=true;
-                }).detach();
-                SetTimer(dialog,3,100,nullptr);
+        if (id==ID_INDEX_ADD || id==ID_INDEX_FOLDER || id==ID_INDEX_DEV ||
+            id==ID_INDEX_REMOVE || id==ID_INDEX_RESET) return editRules(id);
+        if (id==ID_INDEX_BACK) id=page==ID_INDEX_SKIP?ID_INDEX_CACHE:ID_SEARCH_PAGE;
+        if (id==ID_INDEX_REBUILD) return close(id);
+        if (id==ID_INDEX_CLEAR) {
+            if (MessageBoxW(dialog,tr(Text::IndexClearAsk),tr(Text::IndexUsage),
+                            MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES) return;
+            readIndexUsage(IndexAction::Clear);
+        }
+        if (std::ranges::find(sections,id)!=std::end(sections) || id==ID_INDEX_CACHE || id==ID_INDEX_SKIP) {
+            saveIndexRules();
+            page=id;
+            if (page==ID_INDEX_CACHE) readIndexUsage(IndexAction::Measure);
+            if (page==ID_INDEX_SKIP) {
+                indexRules=owner.indexExclusions;
+                SetDlgItemTextW(dialog,ID_INDEX_NAME,L"");
             }
         }
-        if (id==ID_INDEX_SKIP || id==ID_INDEX_RESET) {
-            const auto rules=id==ID_INDEX_SKIP?prompt(dialog,tr(Text::IndexRuleHint),owner.indexExclusions):wstring{};
-            if (id==ID_INDEX_SKIP && rules.empty()) return;
-            if (rules==owner.indexExclusions) return;
-            owner.indexExclusions=rules;
-            owner.saveSettings(L"indexExclusions");
-            if (owner.tool==Tool::Browse)
-                for (int side=0;side<=int(owner.dual);++side) if (owner.panes[side].current().fast) owner.refresh(side);
+        if (id==ID_SIZE_PAGE) EnableWindow(GetDlgItem(dialog,ID_CLEAR_SIZE),TRUE);
+        if (id==ID_UPDATE_HISTORY) id=ID_HISTORY_PAGE;
+        if (id>=ID_HISTORY_PAGE && id<=ID_WEBSITE) {
+            constexpr LPCWSTR urls[]{L"https://github.com/wangh00/Wclar/releases",
+                                     L"https://github.com/wangh00/Wclar",L"https://wclar.whyyzs.de/"};
+            ShellExecuteW(dialog,L"open",urls[id-ID_HISTORY_PAGE],nullptr,nullptr,SW_SHOWNORMAL);
+            return;
         }
         if (id==ID_FIND_HELP) {
             MessageBoxW(dialog,tr(Text::SyntaxHelp),tr(Text::QuickSearch),MB_OK);
@@ -779,6 +888,29 @@ struct DialogPanel {
             paintGlass(px(rail+432),px(512));
         }
         if (id>=ID_UPDATE_CHECK && id<=ID_UPDATE_ACTION) return updateAction(id);
+        if (id==ID_UI_FONT || id==ID_DEFAULT_FONT || id==ID_RESET_STYLE) {
+            LOGFONTW selected{};
+            if (id==ID_UI_FONT) {
+                GetObjectW(owner.font,sizeof(selected),&selected);
+                CHOOSEFONTW picker{sizeof(picker)};
+                picker.hwndOwner=dialog;
+                picker.lpLogFont=&selected;
+                picker.Flags=CF_SCREENFONTS|CF_INITTOLOGFONTSTRUCT|CF_FORCEFONTEXIST|CF_NOVERTFONTS|
+                             CF_NOSCRIPTSEL|CF_ENABLEHOOK;
+                picker.lpfnHook=[](HWND pickerWindow,UINT msg,WPARAM,LPARAM) -> UINT_PTR {
+                    if (msg==WM_INITDIALOG)
+                        for (int control:{cmb2,cmb3}) EnableWindow(GetDlgItem(pickerWindow,control),FALSE);
+                    return 0;
+                };
+                if (!ChooseFontW(&picker)) return;
+            }
+            if (owner.fontFamily!=selected.lfFaceName) {
+                owner.fontFamily=selected.lfFaceName;
+                owner.setFonts();
+                owner.layout();
+                styleChanged=true;
+            }
+        }
         if (id==ID_WALLPAPER) {
             wchar_t path[32768]{};
             OPENFILENAMEW picker{sizeof(picker)};
@@ -866,6 +998,8 @@ struct DialogPanel {
             owner.saveSettings(L"reopenWindows");
         }
         updateSettings();
+        if (id==ID_INDEX_SKIP) SetFocus(GetDlgItem(dialog,ID_INDEX_NAME));
+        if (id==ID_INDEX_CACHE) SetFocus(GetDlgItem(dialog,ID_INDEX_BACK));
         if (id==ID_CUSTOMIZE) SetFocus(GetDlgItem(dialog,ID_COMMAND_LIST));
         if (id==ID_APPEARANCE) SetFocus(GetDlgItem(dialog,ID_WALLPAPER));
         if (id==ID_UPDATES) SetFocus(GetDlgItem(dialog,ID_UPDATE_CHECK));
@@ -956,6 +1090,11 @@ struct DialogPanel {
         if (!dark && (pressed || (SendMessageW(draw.hwndItem,BM_GETSTATE,0,0)&BST_HOT)))
             owner.glass(dc,r,Material::Hover);
         if (focus) owner.glass(dc,draw.rcItem,Material::Focus);
+        if (id==ID_INDEX_BACK) {
+            owner.glass(dc,r,Material::Input);
+            label(dc,r,L"\uE72B",owner.symbolSmall,ink,DT_CENTER);
+            return;
+        }
         if (id==ID_QUERY_CLOSE) {
             label(dc,r,L"\uE711",owner.symbolSmall,ink,DT_CENTER);
             return;
@@ -987,14 +1126,20 @@ struct DialogPanel {
                 label(dc,{r.right-px(32),r.top,r.right-px(8),r.bottom},L"\uE8AB",owner.symbolSmall,muted,DT_CENTER);
             }
             if (std::ranges::find(sections,id)!=std::end(sections)) {
-                if (id==page) owner.glass(dc,r,Material::Active);
+                if (id==section()) owner.glass(dc,r,Material::Active);
                 if (id==ID_UPDATES && updates.notify()) tagDot(dc,r.right-px(16),r.bottom/2,px(8),0);
                 r.left+=px(14);
-                label(dc,r,controlText(draw.hwndItem),id==page?owner.strong:owner.font,id==page?ink:muted);
+                label(dc,r,controlText(draw.hwndItem),id==section()?owner.strong:owner.font,id==section()?ink:muted);
                 return;
             }
-            if ((id>=ID_MOTION && id<=ID_HISTORY_PAGE) || id==ID_TAB_DEFAULT || id==ID_START_SPACE || id==ID_INDEX_SKIP || id==ID_INDEX_RESET || id==ID_INDEX_CACHE) {
+            if ((id>=ID_MOTION && id<=ID_DEFAULT_FONT) || id==ID_TAB_DEFAULT || id==ID_START_SPACE ||
+                (id>=ID_INDEX_SKIP && id<=ID_INDEX_REMOVE)) {
                 owner.glass(dc,r,Material::Input);
+                if (id==ID_INDEX_CACHE || id==ID_INDEX_SKIP) {
+                    label(dc,{r.right-px(38),r.top,r.right-px(10),r.bottom},L"\uE76C",owner.symbolSmall,muted,DT_CENTER);
+                    if (id==ID_INDEX_SKIP)
+                        label(dc,{r.left,r.top,r.right-px(41),r.bottom},to_wstring(owner.indexExclusions.size()),owner.font,muted,DT_RIGHT);
+                }
                 if (id==ID_TINT) {
                     const int x=r.right-px(19),y=r.bottom/2;
                     const auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
@@ -1037,6 +1182,7 @@ struct DialogPanel {
     }
 
     void close(int code) {
+        saveIndexRules();
         if (skipped) KillTimer(dialog,2);
         if (styleChanged) {
             owner.saveSettings(L"appearance");
@@ -1155,7 +1301,10 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             KillTimer(dialog,3);
             sheet.indexUsage=sheet.indexWork->usage;
             sheet.indexWork.reset();
-            sheet.updateSettings();
+            if (sheet.page==ID_INDEX_CACHE) {
+                sheet.indexControls();
+                InvalidateRect(dialog,nullptr,FALSE);
+            }
             if (sheet.indexUsage.errors) showError(dialog,tr(Text::IndexCleanError));
             return TRUE;
         }
@@ -1189,16 +1338,40 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         }
         if (!sheet.query) {
             SetBkMode(dc,TRANSPARENT);
-            label(dc,sheet.box(26,15,360,45),controlText(dialog),sheet.owner.titleFont,ink);
+            label(dc,sheet.box(sheet.indexPage()?66:26,15,370,47),controlText(dialog),sheet.owner.titleFont,ink);
             if (sheet.page==ID_SIZE_PAGE) {
                 const auto mode=sheet.owner.sizeMode;
-                const auto hint=mode==SizeMode::Smart && !sheet.owner.sizeHdd?Text::SmartInfo:Text::ModeInfo;
-                if (mode!=SizeMode::Off) label(dc,sheet.box(29,53,410,83),
-                    tr(mode==SizeMode::Manual?Text::ManualInfo:hint),sheet.owner.captionFont,muted);
+                auto hint=Text::ModeInfo;
+                if (mode==SizeMode::Smart && !sheet.owner.sizeHdd) hint=Text::SmartInfo;
+                if (mode==SizeMode::Hover) hint=Text::HoverInfo;
+                if (mode==SizeMode::Manual) hint=Text::ManualInfo;
+                if (mode!=SizeMode::Off) label(dc,sheet.box(29,53,410,83),tr(hint),sheet.owner.captionFont,muted);
             }
         }
-        if (sheet.page==ID_SEARCH_PAGE && !sheet.owner.indexExclusions.empty())
-            label(dc,sheet.box(29,385,403,418),sheet.owner.indexExclusions,sheet.owner.captionFont,muted,DT_PATH_ELLIPSIS);
+        if (sheet.page==ID_INDEX_CACHE) {
+            const auto usage=sheet.indexWork?L"…":formatSize(sheet.indexUsage.bytes);
+            label(dc,sheet.box(32,75,242,115),tr(Text::IndexUsage),sheet.owner.font,ink);
+            label(dc,sheet.box(242,75,400,115),usage,sheet.owner.strong,ink,DT_RIGHT);
+            label(dc,sheet.box(32,115,300,155),tr(Text::IndexAutomatic),sheet.owner.font,ink);
+            label(dc,sheet.box(300,115,400,155),tr(Text::IndexEnabled),sheet.owner.font,muted,DT_RIGHT);
+            if (!sheet.indexWork && !IsWindowEnabled(GetDlgItem(dialog,ID_INDEX_REBUILD)))
+                label(dc,sheet.box(24,346,410,380),tr(Text::IndexUnavailable),sheet.owner.captionFont,muted,DT_CENTER);
+        }
+        if (sheet.page==ID_INDEX_SKIP) {
+            label(dc,sheet.box(25,54,410,88),tr(Text::IndexExplain),sheet.owner.captionFont,muted);
+            sheet.owner.glass(dc,sheet.box(22,96,296,136),Material::Input);
+            static const auto names=[] {
+                wstring text;
+                for (const auto name:developerFolders) {
+                    if (!text.empty()) text+=L", ";
+                    text+=name;
+                }
+                return text;
+            }();
+            label(dc,sheet.box(22,186,410,214),names,sheet.owner.captionFont,muted,DT_CENTER);
+            if (sheet.indexRules.empty())
+                label(dc,sheet.box(22,222,410,382),tr(Text::IndexEmpty),sheet.owner.font,muted,DT_CENTER);
+        }
         if (sheet.page==ID_APPEARANCE) {
             const auto& window=sheet.owner;
             label(dc,sheet.box(28,51,394,74),tr(Text::Wallpaper),window.captionFont,muted);
@@ -1248,6 +1421,22 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         return FALSE;
     }
     case WM_DRAWITEM:
+        if (w==ID_INDEX_LIST) {
+            const auto& draw=*reinterpret_cast<DRAWITEMSTRUCT*>(l);
+            if (draw.itemID>=sheet.indexRules.size()) return TRUE;
+            const auto dc=draw.hDC;
+            auto row=draw.rcItem;
+            BitBlt(dc,0,row.top,row.right,row.bottom-row.top,sheet.background,sheet.px(sheet.rail+26),sheet.px(222)+row.top,SRCCOPY);
+            SetBkMode(dc,TRANSPARENT);
+            if (draw.itemState&ODS_SELECTED) sheet.owner.glass(dc,row,Material::Active);
+            if ((draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT)) sheet.owner.glass(dc,row,Material::Focus);
+            const auto& path=sheet.indexRules[draw.itemID];
+            label(dc,{0,row.top,sheet.px(36),row.bottom},path.is_absolute()?L"\uE8B7":L"\uE8EC",sheet.owner.symbolSmall,muted,DT_CENTER);
+            row.left+=sheet.px(38);
+            row.right-=sheet.px(8);
+            label(dc,row,path.native(),sheet.owner.font,ink,DT_PATH_ELLIPSIS);
+            return TRUE;
+        }
         if (w==ID_COMMAND_LIST) {
             sheet.drawCommand(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
             return TRUE;
@@ -1258,6 +1447,9 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         }
         sheet.drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
         return TRUE;
+    case WM_CTLCOLORLISTBOX:
+        if (GetDlgCtrlID(reinterpret_cast<HWND>(l))==ID_INDEX_LIST) return reinterpret_cast<INT_PTR>(GetStockObject(NULL_BRUSH));
+        return FALSE;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
         SetTextColor(reinterpret_cast<HDC>(w),ink);
@@ -1272,6 +1464,11 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             return TRUE;
         }
         if (id==IDOK) {
+            if (sheet.page==ID_INDEX_SKIP && GetFocus()==GetDlgItem(dialog,ID_INDEX_NAME) &&
+                GetWindowTextLengthW(GetFocus())) {
+                sheet.editRules(ID_INDEX_ADD);
+                return TRUE;
+            }
             if (sheet.page==ID_CUSTOMIZE) {
                 sheet.editCommand(ID_BIND);
                 return TRUE;
@@ -1371,6 +1568,7 @@ void Window::settings() {
     const auto result=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_SETTINGS),hwnd,panelProc,
                     reinterpret_cast<LPARAM>(&sheet));
     updates.panel=nullptr;
+    if (result==ID_INDEX_REBUILD) return command(Reindex);
     if (result>=ID_FIND_FAST && result<=ID_MAP_SHARE) return command(DialogPanel::actions[result-ID_FIND_FAST]);
     if (result==ID_UPDATE_ACTION) {
         updates.onExit=false;

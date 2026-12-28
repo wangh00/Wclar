@@ -155,7 +155,7 @@ struct Scan {
     bool useSizeTotals=false;
     Path sizeCache;
     std::shared_ptr<Watch> pendingWatch;
-    bool watchingSizes=false, localSizes=false, checkedSizeFilter=false;
+    bool watchingSizes=false, localSizes=false, fastSizes=false, checkedSizeFilter=false;
     ULONGLONG sizeTime() const { return watchingSizes?opened:GetTickCount64(); }
     ChangedPaths changes;
     bool overflow=false;

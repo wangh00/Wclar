@@ -106,6 +106,8 @@ struct Exchange {
     wstring error;
     bool trust=false;
     Bytes start=0;
+    curl_off_t received=0,sent=0;
+    ULONGLONG lastProgress=GetTickCount64();
 
     static int verify(void* opaque,int,const char* key,size_t length) {
         auto& self=*static_cast<Exchange*>(opaque);
@@ -161,8 +163,19 @@ struct Exchange {
 
     static int tick(void* opaque,curl_off_t,curl_off_t downloaded,curl_off_t,curl_off_t uploaded) {
         auto& self=*static_cast<Exchange*>(opaque);
+        const auto before=GetTickCount64();
         if (self.progress && !self.progress->progress(self.start+std::max(downloaded,uploaded))) return 1;
-        return !self.running();
+        if (!self.running()) return 1;
+        // Time inside progress callbacks belongs to pause and rate limiting.
+        self.lastProgress+=GetTickCount64()-before;
+        if (self.received!=downloaded || self.sent!=uploaded) {
+            self.received=downloaded;
+            self.sent=uploaded;
+            self.lastProgress=GetTickCount64();
+        }
+        if (GetTickCount64()-self.lastProgress<90000) return 0;
+        self.error=errorText(ERROR_TIMEOUT);
+        return 1;
     }
 };
 }
@@ -259,10 +272,6 @@ string Remote::request(const string& url,const char* method,vector<string> heade
     curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
     curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,web?"http,https":protocol==Protocol::Sftp?"sftp":"ftp,ftps");
     curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,20L);
-    if (!progress) {
-        curl_easy_setopt(curl,CURLOPT_LOW_SPEED_LIMIT,1L);
-        curl_easy_setopt(curl,CURLOPT_LOW_SPEED_TIME,90L);
-    }
     curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(curl,CURLOPT_FAILONERROR,1L);
     curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,Exchange::tick);
@@ -522,13 +531,26 @@ vector<RemoteEntry> Remote::list(const Path& path) {
     return entries;
 }
 
-void Remote::fetch(const Path& path,HANDLE output,Transfer* progress) {
-    request(location(path),"GET",{},{},output,0,progress);
+void Remote::checkVersion(const Path& path,const RemoteEntry& previous) {
+    const auto entries=list(path.parent_path());
+    const auto current=std::ranges::find(entries,previous.name,&Entry::name);
+    if (current==entries.end() || current->directory() || current->size!=previous.size ||
+        current->etag!=previous.etag || CompareFileTime(&current->modified,&previous.modified))
+        throw RemoteError{tr(Text::SyncChanged)};
 }
 
-bool Remote::matches(const Path& path,HANDLE input,Bytes length) {
+void Remote::fetch(const Path& path,HANDLE output,Transfer& progress,const RemoteEntry& source,bool verify) {
+    vector<string> headers;
+    if (!source.etag.empty()) headers.emplace_back("If-Match: "+source.etag);
+    request(location(path),"GET",std::move(headers),{},output,0,&progress);
+    if (verify && source.etag.empty()) checkVersion(path,source);
+}
+
+bool Remote::matches(const Path& path,HANDLE input,Bytes length,const string& etag) {
     bool equal=true;
-    request(location(path),"GET",{},{},input,0,nullptr,&equal);
+    vector<string> headers;
+    if (!etag.empty()) headers.emplace_back("If-Match: "+etag);
+    request(location(path),"GET",std::move(headers),{},input,0,nullptr,&equal);
     LARGE_INTEGER offset;
     if (!SetFilePointerEx(input,{},&offset,FILE_CURRENT) || Bytes(offset.QuadPart)!=length)
         throw RemoteError{errorText(ERROR_HANDLE_EOF)};
@@ -656,13 +678,7 @@ void Remote::put(const Path& path,HANDLE input,Bytes length,Transfer& progress,c
     bool backedUp=false;
     try {
         request(location(pending),"PUT",{},{},input,length,&progress);
-        if (previous) {
-            const auto entries=list(path.parent_path());
-            const auto current=std::ranges::find(entries,previous->name,&Entry::name);
-            if (current==entries.end() || current->directory() || current->size!=previous->size ||
-                current->etag!=previous->etag || CompareFileTime(&current->modified,&previous->modified))
-                throw RemoteError{tr(Text::SyncChanged)};
-        }
+        if (previous) checkVersion(path,*previous);
         if (!proceed()) throw RemoteError{tr(Text::Cancelled)};
         proceed=[]{return true;};
         if (profile.protocol==Protocol::WebDav) {

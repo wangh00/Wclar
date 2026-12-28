@@ -229,6 +229,14 @@ void Window::finishLaunch() {
     RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME|RDW_UPDATENOW);
 }
 
+static LRESULT CALLBACK closeAfterDialog(HWND dialog,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR owner) {
+    if (msg==WM_NCDESTROY) {
+        RemoveWindowSubclass(dialog,closeAfterDialog,id);
+        PostMessageW(reinterpret_cast<HWND>(owner),WM_CLOSE,0,0);
+    }
+    return DefSubclassProc(dialog,msg,w,l);
+}
+
 LRESULT CALLBACK windowProcedure(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     auto window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg==WM_NCCALCSIZE) {
@@ -259,6 +267,18 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             PostQuitMessage(0);
         }
         return DefWindowProcW(hwnd, msg, w, l);
+    }
+    // 先让最内层模态对话框正常退出，避免其调用栈继续访问已销毁的主窗口。
+    if ((msg==WM_CLOSE || (msg==WM_SYSCOMMAND && (w&0xfff0)==SC_CLOSE)) && !IsWindowEnabled(hwnd)) {
+        EnumThreadWindows(GetCurrentThreadId(),[](HWND dialog,LPARAM owner) -> BOOL {
+            if (GetAncestor(dialog,GA_ROOTOWNER)!=reinterpret_cast<HWND>(owner) ||
+                GetClassLongPtrW(dialog,GCW_ATOM)!=32770 || !IsWindowEnabled(dialog)) return TRUE;
+            SetWindowSubclass(dialog,closeAfterDialog,1,owner);
+            const bool decline=GetDlgItem(dialog,IDNO)!=nullptr;
+            PostMessageW(dialog,decline?WM_COMMAND:WM_CLOSE,decline?IDNO:0,0);
+            return FALSE;
+        },reinterpret_cast<LPARAM>(hwnd));
+        return 0;
     }
     if ((msg==WM_ACTIVATE && LOWORD(w)!=WA_INACTIVE) || msg==WM_CLOSE) claimWriter();
     if (msg==WM_CLOSE && window && updates.onExit && updates.ready && !updates.busy &&

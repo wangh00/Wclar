@@ -13,6 +13,7 @@ struct SizeScan {
     Analysis& job;
     const std::function<void()> yieldToTransfer;
     std::mutex* gate=nullptr;
+    const IndexedSizes* sizes;
     vector<BYTE> buffer;
     ULONGLONG last=GetTickCount64();
 
@@ -22,11 +23,12 @@ struct SizeScan {
             last=now;
             yieldToTransfer();
         }
-        return !job.cancelled;
+        return !job.cancelled && !job.interrupted;
     }
 
     bool read(Bytes id,Bytes& direct,vector<Bytes>& children);
-    bool measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRoot,bool force,FolderTotal& result);
+    bool measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRoot,bool force,FolderTotal& result,
+                 std::unique_lock<std::mutex>& transaction);
 };
 
 bool SizeScan::read(Bytes id,Bytes& direct,vector<Bytes>& children) {
@@ -48,7 +50,7 @@ bool SizeScan::read(Bytes id,Bytes& direct,vector<Bytes>& children) {
     Bytes bytes=0;
     bool partial=false;
     DWORD error=ERROR_CANCELLED;
-    while (!job.cancelled) {
+    while (!job.cancelled && !job.interrupted) {
         if (!GetFileInformationByHandleEx(dir,FileIdBothDirectoryInfo,buffer.data(),DWORD(buffer.size()))) {
             error=GetLastError();
             break;
@@ -84,7 +86,8 @@ bool SizeScan::read(Bytes id,Bytes& direct,vector<Bytes>& children) {
 }
 
 
-bool SizeScan::measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRoot,bool force,FolderTotal& result) {
+bool SizeScan::measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRoot,bool force,FolderTotal& result,
+                 std::unique_lock<std::mutex>& transaction) {
     struct Frame {
         Bytes id,parent,direct=0,sum=0;
         vector<Bytes> children;
@@ -100,7 +103,22 @@ bool SizeScan::measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRo
             if (cached.parent!=parent) tree.attach(id,parent);
             return true;
         }
-        if (!read(id,frame.direct,frame.children)) return false;
+        const IndexedSizes::Directory* source=nullptr;
+        if (!force && sizes) {
+            const auto found=sizes->nodes.find(id);
+            if (found!=sizes->nodes.end()) source=&found->second;
+        }
+        if (source) {
+            frame.direct=source->direct;
+            frame.children=source->children;
+        }
+        if (!source) {
+            // Only directory reads can overlap. Both walks share one SQLite transaction.
+            transaction.unlock();
+            const bool complete=read(id,frame.direct,frame.children);
+            transaction.lock();
+            if (!complete || job.interrupted || job.cancelled) return false;
+        }
         frame.partial=frame.direct==incomplete;
         if (frame.partial) frame.direct=0;
         if (cached.state!=CachedDirectory::Missing) std::sort(frame.children.begin(),frame.children.end());
@@ -142,7 +160,8 @@ namespace {
 enum class Policy { Visible, Hover, Manual };
 
 Policy policy(const SizeRequest& request) {
-    if (request.work!=SizeWork::Automatic) return Policy::Visible;
+    if (request.work!=SizeWork::Automatic && request.work!=SizeWork::Selection && request.work!=SizeWork::Sort)
+        return Policy::Visible;
     const auto root=request.job->root.root_path();
     if (root.empty()) return Policy::Hover;
     const auto drive=GetDriveTypeW(root.c_str());
@@ -151,7 +170,7 @@ Policy policy(const SizeRequest& request) {
     if (drive!=DRIVE_FIXED) return Policy::Manual;
     if (request.mode==SizeMode::Hover) return Policy::Hover;
     if (request.mode==SizeMode::Automatic || request.allowHdd) return Policy::Visible;
-    return lowSeekCost(root)?Policy::Visible:Policy::Hover;
+    return diskReadGate(root)?Policy::Hover:Policy::Visible;
 }
 }
 
@@ -207,10 +226,19 @@ FolderSizes::~FolderSizes() {
     worker.join();
 }
 
+void FolderSizes::offer(IndexedSizes sizes) {
+    auto snapshot=std::make_shared<IndexedSizes>(std::move(sizes));
+    std::lock_guard guard(lock);
+    indexed.swap(snapshot);
+}
+
 void FolderSizes::submit(SizeRequest request) {
     std::lock_guard guard(lock);
     std::erase_if(requests,[](const auto& item){return item.job->cancelled.load();});
-    requests.insert(request.work==SizeWork::Automatic?requests.end():requests.begin(),std::move(request));
+    request.generation=generation;
+    for (const auto& active:batch)
+        if (active.work>request.work) active.job->interrupted=true;
+    requests.push_back(std::move(request));
     wake.notify_one();
 }
 
@@ -228,22 +256,43 @@ FolderTotal FolderSizes::get(const Path& path,unsigned hidden) {
     return it->second;
 }
 
+static size_t totalCost(const Path& key) {
+    return key.native().size()*sizeof(wchar_t)+sizeof(FolderTotal)+sizeof(Path)+64;
+}
+
 void FolderSizes::put(const Path& path,FolderTotal total) {
-    const auto cost=[](const Path& key) {
-        return key.native().size()*sizeof(wchar_t)+sizeof(FolderTotal)+sizeof(Path)+64;
-    };
-    auto [it,added]=totals.insert_or_assign(path,total);
-    if (added) cacheBytes+=cost(path);
-    if (cacheBytes<=1024*1024) return;
+    total.generation=++generation;
+    if (totals.insert_or_assign(path,total).second) cacheBytes+=totalCost(path);
+    constexpr size_t mib=1024*1024;
+    const auto now=GetTickCount64();
+    if (now>=nextBudget || cacheBytes>budget) {
+        MEMORYSTATUSEX memory{sizeof(memory)};
+        GlobalMemoryStatusEx(&memory);
+        const auto limit=std::clamp<size_t>(memory.ullAvailPhys/(512*mib),1,8)*mib;
+        if (cacheBytes>budget) budget*=2;
+        budget=std::min(budget,limit);
+        nextBudget=now+5000;
+    }
+    if (cacheBytes>budget) trim(budget*3/4);
+}
+
+void FolderSizes::trim(size_t target) {
     vector<Totals::iterator> oldest;
-    for (auto i=totals.begin();i!=totals.end();++i)
-        if (i!=it) oldest.push_back(i);
-    std::sort(oldest.begin(),oldest.end(),[](auto a,auto b){return a->second.measured<b->second.measured;});
+    oldest.reserve(totals.size());
+    for (auto i=totals.begin();i!=totals.end();++i) oldest.push_back(i);
+    std::sort(oldest.begin(),oldest.end(),[](auto a,auto b){return a->second.generation<b->second.generation;});
     for (auto i:oldest) {
-        if (cacheBytes<=768*1024) break;
-        cacheBytes-=cost(i->first);
+        if (cacheBytes<=target) break;
+        cacheBytes-=totalCost(i->first);
         totals.erase(i);
     }
+}
+
+void FolderSizes::shrink() {
+    std::lock_guard guard(lock);
+    budget=1024*1024;
+    indexed.reset();
+    if (cacheBytes>budget) trim(budget);
 }
 
 void FolderSizes::remember(const Path& path,FolderTotal total) {
@@ -277,6 +326,7 @@ void FolderSizes::clear() {
     for (auto& request:requests) request.job->cancelled=true;
     requests.clear();
     totals.clear();
+    indexed.reset();
     cacheBytes=0;
     clearing=true;
     wake.notify_one();
@@ -291,52 +341,80 @@ void FolderSizes::putVisible(const SizeRequest& request,size_t row,FolderTotal t
     put(item.path,total);
 }
 
-void FolderSizes::process(SizeTree* tree,HANDLE volume,DWORD serial) {
+void FolderSizes::process(SizeTree* tree,HANDLE volume,DWORD serial,const IndexedSizes* sizes) {
+    std::mutex database;
     for (const auto& request:batch) {
         auto& job=*request.job;
-        if (job.ready || job.cancelled) continue;
+        if (job.ready || job.cancelled || job.interrupted) continue;
         const auto pause=[&] {
             std::unique_lock guard(lock);
-            while (transfers && !job.cancelled) wake.wait_for(guard,std::chrono::milliseconds(200));
+            while (transfers && !job.cancelled && !job.interrupted) wake.wait_for(guard,std::chrono::milliseconds(200));
         };
         const auto plan=policy(request);
         const bool check=request.work==SizeWork::CheckCache;
         const bool manual=request.work==SizeWork::Manual;
-        SizeScan scan{volume,job,pause,diskReadGate(job.root)};
-        for (size_t i=0;i<job.rows.size() && !job.cancelled;++i) {
-            if (plan==Policy::Manual || (check && !tree)) break;
-            if (plan==Policy::Hover && request.hovered!=int(i)) continue;
-            pause();
-            if (job.cancelled) break;
-            const auto& path=job.rows[i].path;
-            const auto previous=get(path,job.hidden);
-            if (previous.measured>1 && (previous.measured>request.queued ||
-                (!manual && previous.currentAt(GetTickCount64(),request.opened)))) continue;
-            job.checked=i+1;
-            FolderTotal total;
-            DWORD drive;
-            Bytes id;
-            if (tree && identity(path,drive,id) && drive==serial) {
-                const auto node=tree->get(id);
-                if (!manual && node.state==CachedDirectory::Clean) {
-                    total.bytes=node.total;
-                    putVisible(request,i,total);
-                    continue;
-                }
-                if (check) continue;
-                if (scan.measure(*tree,id,node,manual,total)) {
-                    putVisible(request,i,total);
-                    continue;
-                }
-            }
-            if (check || job.cancelled) continue;
-            SpaceUpdate update{i};
-            job.measure(path,update,pause);
-            total.bytes=update.bytes;
-            total.partial=update.skipped!=0;
-            putVisible(request,i,total);
+        if (plan==Policy::Manual || (check && !tree)) {
+            job.ready=true;
+            continue;
         }
-        job.ready=true;
+        const auto gate=diskReadGate(job.root);
+        std::atomic_size_t next=0;
+        const auto consume=[&] {
+            SizeScan scan{volume,job,pause,gate,sizes};
+            while (!job.cancelled && !job.interrupted) {
+                const auto i=next.fetch_add(1);
+                if (i>=job.rows.size()) return;
+                if (plan==Policy::Hover && request.hovered!=int(i)) continue;
+                pause();
+                if (job.cancelled || job.interrupted) return;
+                const auto& path=job.rows[i].path;
+                const auto previous=get(path,job.hidden);
+                if (!previous.partial && previous.currentAt(GetTickCount64(),request.opened) &&
+                    (!manual || previous.generation>request.generation)) continue;
+                ++job.checked;
+                FolderTotal total;
+                DWORD drive;
+                Bytes id;
+                if (tree && identity(path,drive,id) && drive==serial) {
+                    std::unique_lock transaction(database);
+                    const auto node=tree->get(id);
+                    if (!manual && node.state==CachedDirectory::Clean) {
+                        total.bytes=node.total;
+                        putVisible(request,i,total);
+                        continue;
+                    }
+                    if (check) continue;
+                    if (scan.measure(*tree,id,node,manual,total,transaction)) {
+                        putVisible(request,i,total);
+                        continue;
+                    }
+                }
+                if (check || job.cancelled || job.interrupted) continue;
+                SpaceUpdate update{i};
+                job.measure(path,update,pause);
+                if (job.interrupted || job.cancelled) return;
+                total.bytes=update.bytes;
+                total.partial=update.skipped!=0;
+                putVisible(request,i,total);
+            }
+        };
+        std::exception_ptr failure;
+        std::jthread helper;
+        if (!check && !gate && plan==Policy::Visible && job.rows.size()>1 &&
+            GetDriveTypeW(job.root.root_path().c_str())==DRIVE_FIXED) {
+            helper=std::jthread([&] {
+                SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
+                try {
+                    consume();
+                } catch (SizeTree::Error) {
+                    failure=std::current_exception();
+                }
+            });
+        }
+        consume();
+        if (helper.joinable()) helper.join();
+        if (failure) std::rethrow_exception(failure);
+        if (!job.interrupted) job.ready=true;
     }
 }
 
@@ -366,16 +444,20 @@ void FolderSizes::run() {
             continue;
         }
         if (stopping) break;
+        std::stable_sort(requests.begin(),requests.end(),[](const auto& a,const auto& b){return a.work<b.work;});
         const auto root=requests.front().job->root.root_path();
         const auto hidden=requests.front().job->hidden;
+        const auto priority=requests.front().work;
         for (auto it=requests.begin();it!=requests.end();) {
-            if (hidden!=it->job->hidden || root!=it->job->root.root_path()) {
+            if (it->work!=priority || hidden!=it->job->hidden || root!=it->job->root.root_path()) {
                 ++it;
                 continue;
             }
+            for (auto& row:it->job->rows) row.state=SizeState::Complete;
             batch.push_back(std::move(*it));
             it=requests.erase(it);
         }
+        auto sizes=indexed;
         guard.unlock();
         const auto pending=[&](size_t) {
             return std::any_of(batch.begin(),batch.end(),[](const SizeRequest& r) {
@@ -411,7 +493,23 @@ void FolderSizes::run() {
                         }
                     }
                     hasTree=true;
-                    process(&tree,volume.get(),info.dwVolumeSerialNumber);
+                    if (sizes && (sizes->hidden!=hidden || sizes->serial!=info.dwVolumeSerialNumber ||
+                        sizes->journal!=journal.journal || sizes->cursor<first || sizes->cursor>journal.cursor))
+                        sizes.reset();
+                    if (sizes && sizes->cursor<journal.cursor) {
+                        Catalog delta{root};
+                        delta.journal=sizes->journal;
+                        delta.cursor=sizes->cursor;
+                        const auto changed=[&](Bytes parent,Bytes id,LONGLONG,DWORD,DWORD reason) {
+                            sizes->nodes.erase(parent);
+                            sizes->nodes.erase(id);
+                            if (reason&USN_REASON_HARD_LINK_CHANGE) sizes->nodes.clear();
+                        };
+                        if (!tree.linkedParents.empty() || journal.cursor-delta.cursor>32*1024*1024 ||
+                            !readJournal(volume.get(),delta,changed,pending)) sizes->nodes.clear();
+                        sizes->cursor=delta.cursor;
+                    }
+                    process(&tree,volume.get(),info.dwVolumeSerialNumber,sizes.get());
                     tree.commit(journal);
                 }
             } catch (SizeTree::Error) {
@@ -419,8 +517,12 @@ void FolderSizes::run() {
             }
             updateBytes();
         }
-        if (pending(0)) process(nullptr,INVALID_HANDLE_VALUE,0);
+        if (pending(0)) process(nullptr,INVALID_HANDLE_VALUE,0,nullptr);
         guard.lock();
+        for (auto& request:batch) {
+            auto& job=*request.job;
+            if (job.interrupted.exchange(false) && !job.cancelled && !job.ready) requests.push_back(std::move(request));
+        }
         batch.clear();
     }
 }

@@ -26,6 +26,7 @@ LRESULT CALLBACK addressProcedure(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR 
     auto& window=*reinterpret_cast<Window*>(data);
     const int side=int(id);
     auto& pane=window.panes[side];
+    if (msg==WM_SETFOCUS) window.prepareAddress(side);
     if (msg==WM_SETFOCUS || msg==WM_KILLFOCUS) {
         pane.hotCrumb=-1;
         InvalidateRect(edit,nullptr,TRUE);
@@ -120,305 +121,6 @@ LRESULT CALLBACK addressProcedure(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR 
 
 }
 
-vector<Path> Pane::selected(bool filesOnly) const {
-    if (snapshotOnly) return {};
-    vector<Path> result;
-    for (int i = ListView_GetNextItem(list, -1, LVNI_SELECTED); i >= 0; i = ListView_GetNextItem(list, i, LVNI_SELECTED))
-        if (visible[i]->folder && (!filesOnly || !visible[i]->directory())) result.push_back(visible[i]->path());
-    return result;
-}
-
-void Pane::countSelection(bool restart) {
-    const auto owner=GetParent(list);
-    const auto timer=75+GetDlgCtrlID(list)-200;
-    if (restart) {
-        selectionBytes=0;
-        lastCounted=-1;
-        counted=0;
-        incomplete=false;
-        KillTimer(owner,timer);
-        if (ListView_GetSelectedCount(list)) SetTimer(owner,timer,16,nullptr);
-        return;
-    }
-    const auto& window=*reinterpret_cast<Window*>(GetWindowLongPtrW(owner,GWLP_USERDATA));
-    const auto until=animationTime()+1.2;
-    const int count=ListView_GetSelectedCount(list);
-    while (counted<count) {
-        lastCounted=ListView_GetNextItem(list,lastCounted,LVNI_SELECTED);
-        if (lastCounted<0) break;
-        const auto& item=*visible[lastCounted];
-        ++counted;
-        if (!item.directory()) selectionBytes+=item.size;
-        if (item.directory()) {
-            const auto size=folderSizes.get(item.path(),window.hidden);
-            const bool known=window.sizeMode!=SizeMode::Off && size.visibleIn(*scan,item);
-            incomplete|=!known;
-            if (known) selectionBytes+=size.bytes;
-        }
-        if (counted%32==0 && animationTime()>=until) return;
-    }
-    KillTimer(owner,timer);
-    RECT status{};
-    GetClientRect(owner,&status);
-    status.top=status.bottom-window.px(32);
-    InvalidateRect(owner,&status,FALSE);
-}
-
-void Pane::checkpoint() {
-    auto& t=current();
-    if (scan) remember();
-    if (t.previous.size()>=64) t.previous.pop_front();
-    t.previous.push_back(t);
-    t.next.clear();
-}
-
-void Pane::remember() {
-    if (!failed) snapshot(current());
-}
-
-void Pane::snapshot(Location& tab) const {
-    tab.selection.clear();
-    for (auto& path : selected()) tab.selection.insert(path.native());
-    int top=firstVisible();
-    while (top<int(visible.size()) && !visible[top]->folder) ++top;
-    tab.top=top<int(visible.size())?visible[top]->path():Path{};
-}
-
-void Pane::stopIndex() {
-    if (!engine) return;
-    engine->detach(this);
-    engine.reset();
-}
-
-void Pane::stop(bool keepIndex) {
-    if (!keepIndex) stopIndex();
-    if (sizing) sizing->cancelled=true;
-    sizing.reset();
-    if (scan) scan->cancel();
-    rebuilding = true;
-    ListView_SetItemCount(list, 0);
-    countSelection(true);
-    visible.clear();
-    order.clear();
-    nextPage.clear();
-    remainder.reset();
-    otherTypes.clear();
-    media.clear();
-    groupRows.clear();
-    headings.clear();
-    restoringResults=false;
-    scan.reset();
-    scanned=skipped=0;
-    stopped=limited=failed=false;
-    rebuilding = false;
-    loading = false;
-}
-
-void Pane::rebuild(bool restore) {
-    rebuilding = true;
-    auto& tab = current();
-    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-    ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-    populateRows();
-    ListView_SetItemCountEx(list, static_cast<int>(visible.size()), LVSICF_NOSCROLL);
-    int top = -1, first = -1;
-    if (restore && (!tab.selection.empty() || !tab.top.empty())) {
-        auto remaining=tab.selection.size();
-        const auto selectedName=remaining==1 && !tab.searching() ? Path(*tab.selection.begin()).filename() : Path{};
-        for (int i = 0; i < static_cast<int>(visible.size()); ++i) {
-            if (!remaining && (tab.top.empty() || top>=0)) break;
-            if (!visible[i]->folder) continue;
-            if (!selectedName.empty() && tab.top.empty() && visible[i]->name!=selectedName.native()) continue;
-            const auto path = visible[i]->path();
-            if (path == tab.top) top = i;
-            if (!tab.selection.contains(path.native())) continue;
-            --remaining;
-            const UINT state = LVIS_SELECTED | (first < 0 ? LVIS_FOCUSED : 0);
-            ListView_SetItemState(list, i, state, state);
-            if (first < 0) first = i;
-        }
-    }
-    if (tab.fast) restoringResults=(!tab.selection.empty() && first<0) || (!tab.top.empty() && top<0);
-    if (first >= 0) ListView_SetSelectionMark(list, first);
-    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-    if (top>0 && !visible[top-1]->folder) --top;
-    if (top>=0 && tab.grid) {
-        RECT box{};
-        ListView_GetItemRect(list,top,&box,LVIR_BOUNDS);
-        ListView_Scroll(list,0,box.top);
-    }
-    if (top>=0 && !tab.grid) {
-        RECT rect{};
-        ListView_GetItemRect(list, 0, &rect, LVIR_BOUNDS);
-        ListView_Scroll(list, 0, (top - ListView_GetTopIndex(list)) * (rect.bottom - rect.top));
-    }
-    if (top < 0 && first >= 0) ListView_EnsureVisible(list, first, FALSE);
-    InvalidateRect(list, nullptr, TRUE);
-    if (!failed && !tab.filters.empty() && visible.empty()) SetWindowTextW(empty,tr(Text::NoMatch));
-    ShowWindow(empty, visible.empty() ? SW_SHOWNA : SW_HIDE);
-    rebuilding = false;
-    countSelection(true);
-}
-
-void Pane::takeResults(Batch& batch) {
-    remainder=std::move(batch.remainder);
-    order=std::move(batch.order);
-    otherTypes=std::move(batch.otherTypes);
-    media=std::move(batch.media);
-    const auto& tab=current();
-    nextPage.clear();
-    beyondPage=batch.limited;
-    limited=batch.limited;
-    if (!tab.searching() || order.size()<=tab.resultLimit) return;
-    nextPage.assign(order.begin()+tab.resultLimit,order.end());
-    order.resize(tab.resultLimit);
-    limited=true;
-}
-
-void Pane::appendPage() {
-    const auto end=nextPage.begin()+std::min(nextPage.size(),searchPage);
-    order.insert(order.end(),nextPage.begin(),end);
-    const bool append=!grouped() && scan->criteria==current();
-    if (append) {
-        visible.insert(visible.end(),nextPage.begin(),end);
-        ListView_SetItemCountEx(list,int(visible.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
-    }
-    if (!append) {
-        remember();
-        rebuild(true);
-    }
-    nextPage.erase(nextPage.begin(),end);
-    limited=!nextPage.empty() || beyondPage;
-}
-
-void Pane::consume() {
-    std::deque<Batch> batches;
-    {
-        std::lock_guard guard(scan->lock);
-        batches.swap(scan->pending);
-    }
-    scan->space.notify_one();
-    auto& tab = current();
-    if (loading && order.empty() && batches.empty() && scan->unreachable.exchange(false)) {
-        Batch cached;
-        snapshotOnly=true;
-        summary=tr(Text::ShareSlow);
-        if (networkSnapshot(tab.path,scan->hidden,ERROR_BAD_NETPATH,&cached)) {
-            scan->storage.push_back(std::move(cached.items));
-            for (const auto& item:scan->storage.back()) order.push_back(&item);
-            summary=tr(Text::OfflineSnapshot)+wstring(tr(Text::Reconnecting));
-            rebuild(true);
-        }
-        SetWindowTextW(empty,summary.c_str());
-        EnableWindow(list,FALSE);
-        InvalidateRect(GetParent(list),nullptr,FALSE);
-    }
-    if (loading && snapshotOnly && !batches.empty()) {
-        ListView_SetItemCount(list,0);
-        visible.clear();
-        order.clear();
-        scan->storage.clear();
-        summary.clear();
-        snapshotOnly=false;
-        EnableWindow(list,TRUE);
-        InvalidateRect(GetParent(list),nullptr,FALSE);
-    }
-    for (auto& batch : batches) {
-        if (!batch.replaced.empty()) {
-            remember();
-            mergeChanges(order,batch,tab.sort,tab.descending,tab.downloads && tab.sort==1);
-            if (!batch.items.empty()) scan->storage.push_back(std::move(batch.items));
-            scanned=order.size();
-            rebuild(true);
-            continue;
-        }
-        if (!batch.finished && batch.remainder) {
-            if (batch.remainder!=remainder) continue;
-            scan->storage.push_back(std::move(remainder->items));
-            media.merge(remainder->media);
-            nextPage=std::move(remainder->order);
-            remainder.reset();
-            loading=false;
-            beyondPage=false;
-            appendPage();
-            continue;
-        }
-        if (tab.fast && (!scan->textQuery || !batch.hint.empty())) {
-            for (const auto& [path,bytes]:batch.folderTotals)
-                folderSizes.remember(path,{bytes,GetTickCount64(),batch.includeHidden});
-            summary=std::move(batch.status);
-            if (!batch.finished && batch.items.empty()) continue;
-            if (!visible.empty()) {
-                if (!restoringResults && (!loading || ListView_GetSelectedCount(list) || firstVisible()>0)) remember();
-                rebuilding=true;
-                ListView_SetItemCount(list,0);
-                visible.clear();
-            }
-            scan->storage.clear();
-            scan->storage.push_back(std::move(batch.items));
-            takeResults(batch);
-            loading=!batch.finished;
-            if (order.empty()) SetWindowTextW(empty,batch.hint.c_str());
-            if (grouped() || !tab.selection.empty() || !tab.top.empty()) {
-                rebuild(true);
-                continue;
-            }
-            groupRows.clear();
-            headings.clear();
-            visible=order;
-            rebuilding=false;
-            ListView_SetItemCountEx(list,int(visible.size()),LVSICF_NOSCROLL);
-            ShowWindow(empty,visible.empty()?SW_SHOWNA:SW_HIDE);
-            continue;
-        }
-        scanned=batch.scanned;
-        skipped=batch.skipped;
-        limited=batch.limited;
-        stopped=batch.stopped;
-        if (!batch.finished) {
-            if (batch.items.empty()) continue;
-            scan->storage.push_back(std::move(batch.items));
-            const bool prefiltered=tab.searching() && scan->criteria==tab;
-            for (auto& item : scan->storage.back()) {
-                if (tab.searching() && order.size()>=tab.resultLimit) break;
-                order.push_back(&item);
-                if (prefiltered || (tab.filters.empty() && (tab.filter.empty() || matchesName(item.name,tab.filter))))
-                    visible.push_back(&item);
-            }
-            ListView_SetItemCountEx(list, static_cast<int>(visible.size()), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
-            if (!visible.empty()) ShowWindow(empty, SW_HIDE);
-            continue;
-        }
-        loading = false;
-        if (batch.error) summary=batch.status.empty()?errorText(batch.error):std::move(batch.status);
-        if (batch.error && scan->network && !tab.searching() && batch.error!=ERROR_ACCESS_DENIED &&
-            batch.error!=ERROR_NETWORK_ACCESS_DENIED && batch.error!=ERROR_LOGON_FAILURE)
-            summary+=tr(Text::Reconnecting);
-        failed = batch.error != 0;
-        snapshotOnly=batch.offline;
-        if (snapshotOnly) {
-            tab.selection.clear();
-            EnableWindow(list,FALSE);
-        }
-        SetWindowTextW(empty, failed ? summary.c_str() :
-            (tab.searching() || !tab.filter.empty() ? tr(Text::NoMatch) : tr(Text::EmptyFolder)));
-        if (ListView_GetSelectedCount(list) || ListView_GetTopIndex(list) > 0) remember();
-        if (!batch.items.empty()) {
-            // The worker has finished. Rows outside the reserved replacement buffer belong to our mutable storage.
-            for (auto& row:batch.order) {
-                if (batch.owns(row)) continue;
-                auto& slot=batch.items.emplace_back(std::move(*const_cast<Entry*>(row)));
-                if (!batch.media.empty()) batch.relocateColumn(row,&slot,batch.media);
-                row=&slot;
-            }
-            scan->storage.clear();
-            scan->storage.push_back(std::move(batch.items));
-        }
-        takeResults(batch);
-        rebuild(true);
-    }
-}
-
 void Window::create(const Path& initial,const Tab* detached) {
     dpi = GetDpiForWindow(hwnd);
     places = {{Text::Home,L"\uE80F", knownFolder(FOLDERID_Profile)}, {Text::Desktop,L"\uE7F4",knownFolder(FOLDERID_Desktop)},
@@ -426,6 +128,7 @@ void Window::create(const Path& initial,const Tab* detached) {
               {Text::Pictures,L"\uEB9F",knownFolder(FOLDERID_Pictures)}, {Text::Music,L"\uE8D6",knownFolder(FOLDERID_Music)},
               {Text::Videos,L"\uE8B2",knownFolder(FOLDERID_Videos)}};
     pins.push_back(places.front().path);
+    savedPins=pins;
     loadSettings();
     if (sizeMode!=SizeMode::Off) folderSizes.open(data);
     const auto child = [&](LPCWSTR type, DWORD style, int id) {
@@ -442,6 +145,7 @@ void Window::create(const Path& initial,const Tab* detached) {
         int j = 0;
         for (auto title:fileHeaders) column(p.list,j++,tr(title),0);
         p.address = child(WC_EDITW, ES_AUTOHSCROLL | WS_TABSTOP, 210+i);
+        SetWindowSubclass(p.address,addressProcedure,i,reinterpret_cast<DWORD_PTR>(this));
         p.filter = child(WC_EDITW, ES_AUTOHSCROLL | WS_TABSTOP, 220+i);
         SendMessageW(p.filter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr(Text::Filter)));
         p.empty = child(WC_STATICW, SS_CENTER, 230+i);
@@ -495,6 +199,7 @@ void Window::create(const Path& initial,const Tab* detached) {
         for (int side=0;side<=int(dual);++side) start(side);
         focus(active);
     }
+    SetTimer(hwnd,112,400,nullptr);
     if (!configError.empty()) showError(hwnd, configError);
 }
 
@@ -559,6 +264,7 @@ void Window::setFonts() {
         family=installed(L"Noto Sans SC")?L"Noto Sans SC":L"DengXian";
     if (language==Language::Traditional && installed(L"Microsoft JhengHei UI"))
         family=L"Microsoft JhengHei UI";
+    if (!fontFamily.empty() && installed(fontFamily.c_str())) family=fontFamily.c_str();
     ReleaseDC(hwnd,dc);
     font = make(15, FW_NORMAL, family);
     strong = make(15, FW_SEMIBOLD, family);
@@ -594,6 +300,13 @@ Window::~Window() {
     }
     for (auto handle : {font, strong, icons, captionFont, mono, titleFont, symbolSmall}) DeleteObject(handle);
     ImageList_Destroy(images);
+}
+
+void Window::prepareAddress(int side) {
+    auto& p=panes[side];
+    if (p.addressReady) return;
+    p.addressReady=true;
+    SHAutoComplete(p.address,SHACF_FILESYSTEM|SHACF_AUTOSUGGEST_FORCE_ON|SHACF_AUTOAPPEND_FORCE_ON);
 }
 
 void Window::layout() {
@@ -652,11 +365,6 @@ void Window::layout() {
     for (int i = 0; i < 2; ++i) {
         auto& p = panes[i];
         const bool shown = !i || dual;
-        if (shown && !p.addressReady) {
-            p.addressReady=true;
-            SHAutoComplete(p.address,SHACF_FILESYSTEM|SHACF_AUTOSUGGEST_FORCE_ON|SHACF_AUTOAPPEND_FORCE_ON);
-            SetWindowSubclass(p.address,addressProcedure,i,reinterpret_cast<DWORD_PTR>(this));
-        }
         ShowWindow(p.list,shown?SW_SHOWNA:SW_HIDE);
         for (auto edit:{p.address,p.filter})
             ShowWindow(edit,shown && (!previewMotion.duration || GetFocus()==edit)?SW_SHOWNA:SW_HIDE);
@@ -761,13 +469,56 @@ void Window::paint(HDC dc) {
     int x=sidebar.right+px(12);
     const int sheet=px(tool==Tool::Browse?98:57);
     const int left=std::min(width,int(sidebar.right)+px(24));
-    const int top=wallpaper?int(client.bottom):std::min(int(client.bottom),sheet+px(24));
+    const int top=wallpaper?int(client.bottom):std::min(int(client.bottom),px(98)+px(24));
     const RECT layoutKey{sidebar.right,sheet,width,client.bottom};
     const bool home=tool==Tool::Computer;
-    const bool cached=surface && home==backdropHome && EqualRect(&layoutKey,&backdropLayout);
+    const size_t pixels=size_t(width)*top+size_t(left)*(client.bottom-top);
+    const bool cacheBoth=surface && !wallpaper && (home || tool==Tool::Browse) && pixels<=4*1024*1024/sizeof(RGBQUAD);
+    const RECT previousKey{sidebar.right,px(backdropHome?57:98),width,client.bottom};
+    if (!alternateBackdrop.empty() && (!cacheBoth || !EqualRect(&previousKey,&backdropLayout)))
+        vector<RGBQUAD>().swap(alternateBackdrop);
+    const bool switching=home!=backdropHome && !alternateBackdrop.empty();
+    const bool prepared=switching && untintedBackdrop;
+    if (switching) {
+        alternateBackdrop.swap(backdropPixels);
+        untintedBackdrop=false;
+        backdropLayout=layoutKey;
+        backdropHome=home;
+    }
+    const bool cached=surface && !prepared && home==backdropHome && EqualRect(&layoutKey,&backdropLayout);
+    const auto copyBackdrop=[&](vector<RGBQUAD>& buffer,bool save) {
+        GdiFlush();
+        auto* stored=buffer.data();
+        for (int y=0;y<client.bottom;++y) {
+            const int span=y<top?width:left;
+            auto* row=surface+y*stride;
+            if (save) std::copy_n(row,span,stored);
+            if (!save) std::copy_n(stored,span,row);
+            stored+=span;
+        }
+    };
+    RECT covered{};
+    if (surface && tool==Tool::Browse && !wallpaper && !dual && IsWindowVisible(panes[0].list)) {
+        GetWindowRect(panes[0].list,&covered);
+        MapWindowPoints(nullptr,hwnd,reinterpret_cast<POINT*>(&covered),2);
+        InflateRect(&covered,-px(16),-px(16));
+    }
     if (!cached) {
+        const int saved=IsRectEmpty(&covered)?0:SaveDC(dc);
+        if (saved) ExcludeClipRect(dc,covered.left,covered.top,covered.right,covered.bottom);
         fill(dc,client,white);
-        if (!wallpaper) backdrop(dc,client,left,top);
+        if (saved) RestoreDC(dc,saved);
+        if (prepared) copyBackdrop(backdropPixels,false);
+        if (!wallpaper && !prepared) {
+            backdrop(dc,client,left,top);
+            // 共用未着色的渐变，首次切换时再绘制对应的面板。
+            if (cacheBoth && !IsIconic(hwnd)) {
+                alternateBackdrop.resize(pixels);
+                copyBackdrop(alternateBackdrop,true);
+                untintedBackdrop=true;
+                SetTimer(hwnd,102,5000,nullptr);
+            }
+        }
         if (wallpaper) {
             const int w=wallpaper->width,h=wallpaper->height;
             Gdiplus::Bitmap image(w,h,w*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(wallpaper->pixels.data()));
@@ -789,30 +540,33 @@ void Window::paint(HDC dc) {
         }
         glass(dc,{sidebar.right,sheet,width+px(24),client.bottom+px(24)},Material::Panel);
     }
-    if (surface) {
-        // 无壁纸时只缓存顶栏和侧栏，有壁纸时各子窗口共用整幅底图。
-        if (!cached) {
-            const size_t pixels=width*top+left*(client.bottom-top);
-            if (backdropPixels.capacity()>pixels*2) vector<RGBQUAD>().swap(backdropPixels);
-            backdropPixels.resize(pixels);
-            backdropLayout=layoutKey;
-            backdropHome=home;
-        }
+    if (surface && !cached) {
+        if (backdropPixels.capacity()>pixels*2) vector<RGBQUAD>().swap(backdropPixels);
+        backdropPixels.resize(pixels);
+        copyBackdrop(backdropPixels,true);
+        backdropLayout=layoutKey;
+        backdropHome=home;
+    }
+    if (cached) {
         GdiFlush();
-        const int lastRow=cached?bounds.bottom:client.bottom;
-        for (int y=cached?bounds.top:0;y<lastRow;++y) {
+        for (int y=bounds.top;y<bounds.bottom;++y) {
             const int span=y<top?width:left;
             const int start=y<top?y*width:width*top+(y-top)*left;
             const int end=std::min(span,int(bounds.right));
             auto* row=surface+y*stride;
-            if (!cached) {
-                std::copy_n(row,span,backdropPixels.data()+start);
-                continue;
-            }
             if (bounds.left<end)
                 std::copy(backdropPixels.data()+start+bounds.left,backdropPixels.data()+start+end,row+bounds.left);
             if (span>=bounds.right) continue;
             const int first=std::max(span,int(bounds.left));
+            // WS_CLIPCHILDREN 会裁掉列表内部，只还原外沿供玻璃效果采样。
+            if (y>=covered.top && y<covered.bottom && covered.left<covered.right) {
+                const auto paper=night?RGBQUAD{32,29,28,255}:RGBQUAD{255,255,255,255};
+                const int from=std::clamp(int(covered.left),first,int(bounds.right));
+                const int to=std::clamp(int(covered.right),from,int(bounds.right));
+                std::fill(row+first,row+from,paper);
+                std::fill(row+to,row+bounds.right,paper);
+                continue;
+            }
             if (!night && !home) {
                 std::memset(row+first,255,(bounds.right-first)*sizeof(RGBQUAD));
                 continue;
@@ -1065,7 +819,7 @@ void Window::paint(HDC dc) {
         const RECT second{center,r.top+px(6),r.right-px(40),px(94)};
         glass(dc,infoPane?second:first,Material::Active);
         label(dc,first,tr(Text::Preview),captionFont,infoPane?muted:ink,DT_CENTER);
-        label(dc,second,tr(Text::InfoPane),captionFont,infoPane?ink:muted,DT_CENTER);
+        label(dc,second,tr(Text::Details),captionFont,infoPane?ink:muted,DT_CENTER);
         hits.push_back({infoPane?first:second,InfoPane,active,0,true});
         button(dc,{r.right-px(40),r.top+px(7),r.right-px(8),px(93)},Preview,active,0,L"\uE711",L"");
         label(dc,{r.left+px(18),px(100),r.right-px(14),px(133)},previewName,font,ink);
@@ -1282,6 +1036,10 @@ void Window::paint(HDC dc) {
     const bool more=p.limited && !p.loading;
     const int edge=width-px(transfer?218:dual?80:16);
     if (more) button(dc,{edge-px(122),bottom,edge,client.bottom},MoreResults,active,0,L"",tr(Text::MoreResults));
+    const bool missing=has && !more && p.measurableSizes && p.counted==int(ListView_GetSelectedCount(p.list)) &&
+        !p.loading && !p.snapshotOnly && !p.current().searching() && sizeMode!=SizeMode::Off && !isRemote(p.current().path);
+    if (missing) button(dc,{edge-px(178),bottom,edge,client.bottom},MeasureFolder,active,1,L"",
+        tr(Text::MeasureMissing)+wstring(L" (")+to_wstring(p.measurableSizes)+L")",false,!p.sizing || !p.manualSize);
     if (bounds.bottom<=bottom || bounds.right<=sidebar.right) return;
     fill(dc,{sidebar.right,bottom,width,bottom+1},line);
     const auto entries=p.visible.size()-p.groupRows.size();
@@ -1291,9 +1049,9 @@ void Window::paint(HDC dc) {
     if (has) {
         const auto count=ListView_GetSelectedCount(p.list);
         status += tr(Text::SelectedStatus) + to_wstring(count) + tr(count==1?Text::Item:Text::Items);
-        if (p.counted==int(count) && (!p.incomplete || p.selectionBytes)) {
+        if (p.counted==int(count) && (!p.missingSizes || p.selectionBytes)) {
             status+=L"    ";
-            if (p.incomplete) status+=tr(Text::KnownBytes);
+            if (p.missingSizes) status+=tr(Text::KnownBytes);
             status+=formatSize(p.selectionBytes);
         }
     }
@@ -1308,7 +1066,7 @@ void Window::paint(HDC dc) {
     if (p.snapshotOnly) status=p.summary+L"    "+status;
     if (!p.snapshotOnly && !p.summary.empty()) status += L"    " + p.summary;
     if (networkRequest) status=tr(networkRequest->unreachable?Text::ShareSlow:Text::Reading)+wstring(L"  ")+networkRequest->path.native()+L"    Esc";
-    label(dc,{sidebar.right+px(16),bottom,edge-(more?px(128):0),client.bottom},status,captionFont,muted);
+    label(dc,{sidebar.right+px(16),bottom,edge-px(more?128:missing?184:0),client.bottom},status,captionFont,muted);
     wstring right = dual ? (active ? tr(Text::RightPane) : tr(Text::LeftPane)) : L"";
     if (paired) right=tr(Text::PairNav)+wstring(L" · ")+right;
     if (transfer) right = tr(Text::Processing) + to_wstring(transfer->done.load()) + L" / " + to_wstring(jobs.front().sources.size());
@@ -1355,9 +1113,11 @@ void Window::start(int side, bool rebuildIndex, std::shared_ptr<Scan> previousSc
     KillTimer(hwnd,95+side);
     KillTimer(hwnd,40+side);
     KillTimer(hwnd,103+side);
+    KillTimer(hwnd,106+side);
     KillTimer(hwnd,50+side);
     KillTimer(hwnd,56+side);
     KillTimer(hwnd,58+side);
+    KillTimer(hwnd,110+side);
     p.nextExpiry=0;
     if (!t.viewLoaded) {
         const auto known=views.find(t.path);
@@ -1385,7 +1145,8 @@ void Window::start(int side, bool rebuildIndex, std::shared_ptr<Scan> previousSc
         if (t.scope>1) roots.emplace_back(wstring(1,wchar_t(t.scope))+L":\\");
     }
     const bool reuse=t.fast && p.engine && p.engine->exclusions==indexExclusions && p.engine->matches(roots);
-    const bool keepForBack=p.engine && !t.searching() && !t.previous.empty() && t.previous.back().fast;
+    const bool keepForBack=p.engine && p.engine->keepWarm && !t.searching() && !t.previous.empty() &&
+                           t.previous.back().fast && t.previous.back().resultLimit<=8*searchPage;
     KillTimer(hwnd,70+side);
     // 只保留一层目录的索引，短时间内后退时无需重新装载或遍历。
     if (keepForBack) SetTimer(hwnd,70+side,15000,nullptr);
@@ -1410,7 +1171,22 @@ void Window::start(int side, bool rebuildIndex, std::shared_ptr<Scan> previousSc
     SetWindowTextW(p.empty,t.searching() ? tr(Text::SearchingFiles) : tr(Text::Reading));
     ShowWindow(p.empty,t.searching()?SW_SHOWNA:SW_HIDE);
     if (!t.searching()) SetTimer(hwnd,40+side,140,nullptr);
-    if (!p.width || p.searchBar!=(t.canSaveSearch() && !isRemote(t.path)) || bool(p.columns[4]) != (t.searching() || (t.columns&pathColumnBit)) || t.fast || p.filterBox.top==px(148)) {
+    if (!t.fast) {
+        prepareScan(p);
+        if (previousScan && !t.recursive && sizeMode!=SizeMode::Off) {
+            std::lock_guard guard(previousScan->lock);
+            if (previousScan->pendingWatch && !previousScan->overflow && previousScan->changes.empty()) {
+                p.scan->pendingWatch=std::move(previousScan->pendingWatch);
+                p.scan->opened=previousScan->opened;
+            }
+        }
+        if (isRemote(t.path)) std::thread(remoteDirectory,hwnd,side,p.scan,t.path,hidden,t.sort,t.descending).detach();
+        if (!t.recursive && !isRemote(t.path) && (PathIsUNCW(t.path.c_str()) || PathIsNetworkPathW(t.path.c_str())))
+            SetTimer(hwnd,103+side,400,nullptr);
+        if (!isRemote(t.path)) std::thread(readDirectory,hwnd,side,p.scan,t.path,hidden,t.sort,t.descending,t.recursive,t.query,t.downloads).detach();
+    }
+    const bool needsLayout=!p.width || p.searchBar!=(t.canSaveSearch() && !isRemote(t.path)) || bool(p.columns[4]) != (t.searching() || (t.columns&pathColumnBit)) || t.fast || p.filterBox.top==px(148);
+    if (needsLayout) {
         p.width = 0;
         layout();
     }
@@ -1432,25 +1208,11 @@ void Window::start(int side, bool rebuildIndex, std::shared_ptr<Scan> previousSc
         if (!reuse) p.engine=FastSearch::acquire(data/L"Index",std::move(roots),indexExclusions);
         queryIndex(side,rebuildIndex);
     }
-    if (!t.fast) {
-        prepareScan(p);
-        if (previousScan && !t.recursive && sizeMode!=SizeMode::Off) {
-            std::lock_guard guard(previousScan->lock);
-            if (previousScan->pendingWatch && !previousScan->overflow && previousScan->changes.empty()) {
-                p.scan->pendingWatch=std::move(previousScan->pendingWatch);
-                p.scan->opened=previousScan->opened;
-            }
-        }
-        if (isRemote(t.path)) std::thread(remoteDirectory,hwnd,side,p.scan,t.path,hidden,t.sort,t.descending).detach();
-        if (!t.recursive && !isRemote(t.path) && (PathIsUNCW(t.path.c_str()) || PathIsNetworkPathW(t.path.c_str())))
-            SetTimer(hwnd,103+side,400,nullptr);
-        if (!isRemote(t.path)) std::thread(readDirectory,hwnd,side,p.scan,t.path,hidden,t.sort,t.descending,t.recursive,t.query,t.downloads).detach();
-    }
     if (side==active) {
         SetWindowTextW(hwnd,(t.path.wstring()+L"  —  Wclar").c_str());
         schedulePreview();
     }
-    InvalidateRect(hwnd,nullptr,FALSE);
+    if (!needsLayout) InvalidateRect(hwnd,nullptr,FALSE);
 }
 
 
@@ -1471,7 +1233,7 @@ void Pane::updateSizeRows() {
         if (!regroup && std::equal(folders.begin(),folders.end(),order.begin())) return;
     }
     remember();
-    if (!firstVisible()) tab.top.clear();
+    keepSizeTop=!firstVisible();
     std::copy(folders.begin(),folders.end(),order.begin());
     rebuild(true);
     InvalidateRect(GetParent(list),nullptr,FALSE);
@@ -1481,29 +1243,42 @@ void Window::scheduleSizes(int side,bool viewChanged) {
     auto& p=panes[side];
     if (p.snapshotOnly || isRemote(p.current().path)) return;
     if (tool!=Tool::Browse || !p.scan || p.loading || p.current().searching() || sizeMode==SizeMode::Off) return;
-    if (viewChanged && p.scan->localSizes) SetTimer(hwnd,58+side,80,nullptr);
-    if (sizeMode!=SizeMode::Manual) SetTimer(hwnd,50+side,500,nullptr);
+    if (viewChanged && p.scan->localSizes) SetTimer(hwnd,58+side,40,nullptr);
+    if (sizeMode==SizeMode::Manual || (!p.scan->localSizes && !p.scan->network)) return;
+    if (p.scan->network && (!sizeNetwork || sizeMode==SizeMode::Hover)) return;
+    const bool hoverOnly=sizeMode==SizeMode::Hover || (sizeMode==SizeMode::Smart && !p.scan->fastSizes && !sizeHdd);
+    const UINT delay=p.scan->network?800:hoverOnly?300:p.scan->fastSizes?(viewChanged?170:100):500;
+    SetTimer(hwnd,50+side,delay,nullptr);
 }
 
 void Window::measureSizes(int side,SizeWork work) {
     auto& p=panes[side];
-    const bool manual=work==SizeWork::Manual;
+    const bool manual=work==SizeWork::Manual || work==SizeWork::Missing;
+    const bool selected=work==SizeWork::Selection;
     const bool checking=work==SizeWork::CheckCache;
     if (tool!=Tool::Browse || !p.scan || p.snapshotOnly || p.current().searching() ||
         sizeMode==SizeMode::Off || IsIconic(hwnd)) return;
-    if (!manual && (p.loading || transfer || p.current().grid)) return;
-    if (checking && !p.scan->localSizes) return;
+    const bool automatic=p.scan->localSizes && sizeMode<=SizeMode::Automatic &&
+        (p.scan->fastSizes || sizeHdd || sizeMode==SizeMode::Automatic);
+    const bool sortAll=automatic && p.current().sort==3;
+    if (!manual && (p.loading || transfer || (p.current().grid && !sortAll && !selected))) return;
+    if (checking && (!p.scan->localSizes || !folderSizes.hasTree)) return;
+    if (selected && (!automatic || ListView_GetSelectedCount(p.list)>32)) return;
     if (work==SizeWork::Automatic && sizeMode==SizeMode::Manual) return;
-    if (p.sizing && !p.sizing->ready && !p.sizing->cancelled) {
+    if (p.sizing && !p.sizing->cancelled && !manual) {
         if (checking) {
             if (p.current().filters.contains(3) && !p.scan->checkedSizeFilter) SetTimer(hwnd,58+side,250,nullptr);
             return;
         }
-        if (!manual) {
+        if (selected && p.manualSize) return;
+        if (selected && p.sizeWork==SizeWork::CheckCache) {
+            SetTimer(hwnd,110+side,60,nullptr);
+            return;
+        }
+        if (!selected && p.sizeWork!=SizeWork::Sort) {
             scheduleSizes(side,false);
             return;
         }
-        p.sizing->cancelled=true;
     }
     auto job=std::make_shared<Analysis>();
     job->tool=Tool::Browse;
@@ -1512,18 +1287,18 @@ void Window::measureSizes(int side,SizeWork work) {
     int hovered=-1;
     const auto reference=p.scan->sizeTime();
     const auto opened=p.scan->localSizes?p.scan->opened:0;
-    if (checking && !folderSizes.hasTree) return;
     const auto add=[&](const Entry& entry,int row) {
         if (!entry.canMeasure()) return;
-        const bool hot=hoverList==p.list && row==hoverRow;
-        if (work==SizeWork::Automatic && sizeMode==SizeMode::Hover && !hot) return;
+        const bool hot=hoverList==p.list && row==hoverRow && row>=0;
+        if (work==SizeWork::Automatic && !automatic && !p.scan->network && !hot) return;
         const auto path=entry.path();
         const auto total=folderSizes.get(path,hidden);
+        if (work==SizeWork::Missing && total.visibleIn(*p.scan,entry)) return;
         if (!manual && total.currentAt(total.partial?GetTickCount64():reference,opened)) return;
         if (hot) hovered=int(job->rows.size());
         job->rows.push_back({path});
     };
-    if (manual) {
+    if (manual || selected) {
         for (int i=ListView_GetNextItem(p.list,-1,LVNI_SELECTED);i>=0;i=ListView_GetNextItem(p.list,i,LVNI_SELECTED))
             add(*p.visible[i],i);
     }
@@ -1534,25 +1309,45 @@ void Window::measureSizes(int side,SizeWork work) {
         for (const auto entry:p.order)
             if (entry->directory()) add(*entry,-1);
     }
-    if (!manual && !checkFiltered) {
+    if (!manual && !selected && !checkFiltered && !p.current().grid) {
         const int first=ListView_GetTopIndex(p.list);
         const int end=std::min(int(p.visible.size()),first+ListView_GetCountPerPage(p.list)+1);
         for (int i=first;i<end;++i) add(*p.visible[i],i);
     }
+    const bool waiting=p.sizing && !p.sizing->cancelled;
+    if (sortAll && work==SizeWork::Automatic && job->rows.empty() && !waiting && p.sortCursor<p.order.size()) {
+        work=SizeWork::Sort;
+        const auto end=std::min(p.order.size(),p.sortCursor+512);
+        while (p.sortCursor<end && job->rows.size()<64) add(*p.order[p.sortCursor++],-1);
+        if (job->rows.empty()) {
+            if (p.sortCursor<p.order.size()) SetTimer(hwnd,50+side,16,nullptr);
+            if (p.sortCursor==p.order.size()) p.updateSizeRows();
+            return;
+        }
+    }
     if (job->rows.empty()) return;
+    if (p.sizing && work!=SizeWork::Sort) {
+        p.sizing->cancelled=true;
+        p.sortCursor=0;
+    }
+    p.sizeWork=work;
     p.lastSizeRow=0;
     p.sizing=job;
     p.manualSize=manual;
     p.verifySizes=false;
     folderSizes.submit({job,sizeMode,sizeHdd,sizeNetwork,work,hovered,opened});
-    SetTimer(hwnd,52+side,checking?32:220,nullptr);
+    SetTimer(hwnd,52+side,checking?32:80,nullptr);
 }
 
 wstring Window::sizeText(Pane& p,const Entry& entry) {
     if (!entry.directory()) return formatSize(entry.size);
     if (sizeMode==SizeMode::Off) return {};
     const auto total=folderSizes.get(entry.path(),hidden);
-    if (!total.visibleIn(*p.scan,entry)) return {};
+    if (!total.visibleIn(*p.scan,entry)) {
+        if (total.measured && !total.partial && entry.canMeasure() && !p.current().searching())
+            return L"≈ "+formatSize(total.bytes);
+        return {};
+    }
     if (p.scan->network) {
         const auto expiry=total.measured+60000;
         const auto now=GetTickCount64();
@@ -1574,57 +1369,13 @@ void Window::resetSizes(bool clear) {
         if (p.sizing) p.sizing->cancelled=true;
         KillTimer(hwnd,50+i);
         if (!p.current().searching() && !clear) refresh(i);
-        if (clear) p.updateSizeRows();
+        if (clear) {
+            p.sortCursor=0;
+            p.countSelection(true);
+            p.updateSizeRows();
+        }
         InvalidateRect(p.list,nullptr,FALSE);
     }
-}
-
-void Window::refreshTagSearch() {
-    if (tool!=Tool::Browse) return;
-    for (int side=0;side<=int(dual);++side) {
-        const auto& current=panes[side].current();
-        if (current.fast && StrStrIW(current.expression.c_str(),L"tag:")) refresh(side);
-    }
-}
-
-void Window::prepareScan(Pane& p) {
-    const auto& t=p.current();
-    p.scan=std::make_shared<Scan>();
-    auto& scan=*p.scan;
-    if (t.searching()) scan.criteria=t;
-    if (!t.searching() && !t.filters.empty()) scan.criteria.filters.insert(t.filters.lower_bound(9),t.filters.end());
-    scan.hidden=hidden;
-    scan.mediaFilter=t.sort==7 || t.sort==8 || t.filters.contains(7) || t.filters.contains(8);
-    scan.resultLimit=t.resultLimit;
-    if (t.recursive || (t.fast && t.resultLimit>searchPage))
-        scan.lookahead=std::min(t.resultLimit,8*searchPage);
-    scan.useSizeTotals=sizeMode!=SizeMode::Off;
-    if (scan.useSizeTotals && (!t.fast || t.scope==0)) scan.sizeCache=data/L"FolderSize";
-}
-
-void Window::queryIndex(int side,bool rebuild) {
-    auto& p=panes[side];
-    const auto& t=p.current();
-    prepareScan(p);
-    if (StrStrIW(t.expression.c_str(),L"tag:")) {
-        for (const auto& [path,records]:tags) {
-            const auto mask=tagMask(path);
-            if (mask) p.scan->tagged[lower(path.parent_path().native())][lower(path.filename().native())]=mask;
-        }
-    }
-    SearchRequest request{p.scan,t.expression,t.sort,t.descending,hidden};
-    if (request.searchesContent()) {
-        if (t.scope) {
-            p.loading=false;
-            SetWindowTextW(p.empty,tr(Text::ContentScope));
-            ShowWindow(p.empty,SW_SHOWNA);
-            return;
-        }
-        p.scan->textQuery=true;
-        std::thread(searchContent,hwnd,side,t.path,std::move(request)).detach();
-        return;
-    }
-    p.engine->submit(&p,hwnd,side,std::move(request),rebuild);
 }
 
 void Window::refresh(int side) {
@@ -1634,7 +1385,9 @@ void Window::refresh(int side) {
     const bool keep=p.sizing && (p.manualSize || p.scan->watchingSizes) &&
                     p.sizing->root==p.current().path && p.sizing->hidden==hidden;
     auto measuring=keep?std::move(p.sizing):nullptr;
+    const bool keepTop=p.current().sort==3 && !p.current().searching() && !p.visible.empty() && !p.firstVisible();
     start(side,false,p.scan);
+    p.keepSizeTop=keepTop;
     if (measuring) p.sizing=std::move(measuring);
 }
 
@@ -1859,7 +1612,10 @@ LRESULT Window::notify(NMHDR* header) {
     }
     case LVN_ENDSCROLL:
         p.restoringResults=false;
-        if (p.sizing && !p.manualSize) p.sizing->cancelled=true;
+        if (p.sizing && !p.manualSize && p.sizeWork!=SizeWork::Selection) {
+            p.sizing->cancelled=true;
+            p.sortCursor=0;
+        }
         scheduleSizes(side);
         break;
     case LVN_COLUMNCLICK: {
@@ -1906,6 +1662,7 @@ LRESULT Window::notify(NMHDR* header) {
             p.rebuilding=false;
         }
         p.countSelection(true);
+        if (sizeMode<=SizeMode::Automatic && ListView_GetSelectedCount(p.list)) SetTimer(hwnd,110+side,60,nullptr);
         if (active==side) schedulePreview();
         break;
     case NM_RCLICK: {
@@ -2019,7 +1776,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_QUERYENDSESSION:
         saveWindows(true);
-        flushViews();
+        flushViews(true);
         return TRUE;
     case WM_DESTROY:
         transferNotice(false);
@@ -2028,7 +1785,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         std::erase(liveWindows,this);
         if (!liveWindows.empty() && pendingVolumes) SetTimer(liveWindows.front()->hwnd,81,160,nullptr);
         closeShell();
-        flushViews();
+        flushViews(liveWindows.empty());
         stopMedia();
         RevokeDragDrop(hwnd);
         if (associationWatch) SHChangeNotifyDeregister(associationWatch);
@@ -2105,6 +1862,15 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         if (paintBuffer) EndBufferedPaint(paintBuffer,TRUE);
         surface=nullptr;
         EndPaint(hwnd,&ps);
+        if (enteringList && reveal.duration) {
+            // 连续动画可能让地址栏和筛选框一直等到最后一帧才收到 WM_PAINT。
+            if (!listFrame.dc) {
+                const auto& entering=panes[enteringList==panes[1].list];
+                UpdateWindow(entering.address);
+                UpdateWindow(entering.filter);
+            }
+            UpdateWindow(enteringList);
+        }
         if (tool==Tool::Browse && (previewMotion.duration || taskMotion.duration)) {
             for (int i=0;i<=int(dual);++i)
                 RedrawWindow(panes[i].list,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
@@ -2143,6 +1909,9 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case ViewChanged:
         if (tool==Tool::Browse && w<=WPARAM(dual)) refresh(int(w));
+        return 0;
+    case SettingsFailed:
+        settingsFailed();
         return 0;
     case SettingsChanged:
         if (!popupMenu && !moving && !closing) loadSettings(true);
@@ -2624,6 +2393,22 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_TIMER:
         if (w==102) {trimImages(false);return 0;}
+        if (w==112) {
+            if (launchMotion.duration || reveal.duration || treeMotion.duration) return 0;
+            KillTimer(hwnd,w);
+            if ((tool==Tool::Computer || tool==Tool::Browse) && !IsIconic(hwnd))
+                for (int i=0;i<=int(dual);++i) prepareAddress(i);
+            return 0;
+        }
+        if (w==106 || w==107) {
+            KillTimer(hwnd,w);
+            const auto side=int(w)-106;
+            auto& p=panes[side];
+            if (!p.scan || !p.scan->textQuery || p.scan->stopSearch) return 0;
+            const auto& t=p.current();
+            std::thread(searchContent,hwnd,side,t.path,SearchRequest{p.scan,t.expression,t.sort,t.descending,hidden}).detach();
+            return 0;
+        }
         if (w==105) {
             KillTimer(hwnd,w);
             if (networkRequest) std::thread([request=networkRequest,window=hwnd] {
@@ -2707,7 +2492,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         }
         if (w==72) {pollShell();return 0;}
         if (w==73) {
-            if (!pendingViews.empty()) saveSettings(L"viewsIdle");
+            flushViews();
             return 0;
         }
         if (w==70 || w==71) {
@@ -2760,6 +2545,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             const int side=int(w)-56;
             auto& p=panes[side];
             p.nextExpiry=0;
+            p.countSelection(true);
             p.updateSizeRows();
             InvalidateRect(p.list,nullptr,FALSE);
             if (sizeNetwork) scheduleSizes(side);
@@ -2785,9 +2571,16 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             if (!wholeFolder)
                 for (const auto& path:changes) folderSizes.invalidate(path);
             if (p.sizing && !p.manualSize && !p.sizing->checked.load()) p.sizing->cancelled=true;
+            p.sortCursor=0;
+            p.countSelection(true);
             p.updateSizeRows();
             InvalidateRect(p.list,nullptr,FALSE);
             scheduleSizes(side,false);
+            return 0;
+        }
+        if (w==110 || w==111) {
+            KillTimer(hwnd,w);
+            measureSizes(int(w)-110,SizeWork::Selection);
             return 0;
         }
         if (w==58 || w==59) {
@@ -2825,7 +2618,8 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
                 p.verifySizes=false;
                 if (!verify->rows.empty()) {
                     p.sizing=verify;
-                    p.manualSize=false;
+                    p.sizeWork=SizeWork::VerifyManual;
+                    p.manualSize=true;
                     folderSizes.submit({verify,sizeMode,sizeHdd,sizeNetwork,SizeWork::VerifyManual,-1});
                     return 0;
                 }
@@ -2836,14 +2630,28 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             }
             if (finished) {
                 if (folderSizes.linksChanged.exchange(false)) {
-                    for (auto peer:liveWindows)
-                        for (int i=0;i<=int(peer->dual);++i) peer->scheduleSizes(i,false);
+                    for (auto peer:liveWindows) {
+                        if (peer->tool!=Tool::Browse) continue;
+                        for (int i=0;i<=int(peer->dual);++i) {
+                            auto& other=peer->panes[i];
+                            other.sortCursor=0;
+                            other.countSelection(true);
+                            other.updateSizeRows();
+                            peer->scheduleSizes(i,false);
+                        }
+                    }
                 }
-                if (p.manualSize) scheduleSizes(int(w)-52,false);
+                const bool sorting=p.sizeWork==SizeWork::Sort && !p.sizing->cancelled;
+                const bool more=sorting && p.sortCursor<p.order.size();
+                if (p.manualSize || p.sizeWork==SizeWork::Selection) scheduleSizes(int(w)-52,false);
+                const bool startSort=p.sizeWork==SizeWork::Automatic && !p.sizing->cancelled &&
+                    p.current().sort==3 && p.scan->localSizes && sizeMode<=SizeMode::Automatic &&
+                    (p.scan->fastSizes || sizeHdd || sizeMode==SizeMode::Automatic);
+                if (more || startSort) SetTimer(hwnd,50+(w-52),16,nullptr);
                 KillTimer(hwnd,w);
                 p.sizing.reset();
                 if (ListView_GetSelectedCount(p.list)) p.countSelection(true);
-                p.updateSizeRows();
+                if (!more) p.updateSizeRows();
             }
             RECT column;
             if (ListView_GetSubItemRect(p.list,ListView_GetTopIndex(p.list),3,LVIR_BOUNDS,&column)) {
