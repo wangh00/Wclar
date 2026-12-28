@@ -2,6 +2,8 @@
 setlocal
 cd /d "%~dp0.."
 set "BUILD_DIR=.cache\build"
+set "RUN_TESTS="
+if /i "%~1"=="--test" set "RUN_TESTS=1"
 rem MSVC's CMake compiler probe can abort in a non-ASCII source directory.
 powershell.exe -NoProfile -NonInteractive -Command "if ($PWD.Path -match '[^\x00-\x7f]') { exit 1 }" && goto build
 for %%D in (W V U T S R Q P O N M L K J I H G F) do if not exist %%D:\ (
@@ -41,5 +43,9 @@ chcp 65001 >nul
 cmake --version || exit /b 1
 cmake -S . -B "%BUILD_DIR%" -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=Release || exit /b 1
 cmake --build "%BUILD_DIR%" || exit /b 1
+if defined RUN_TESTS (
+    cmake --build "%BUILD_DIR%" --target WclarTests || exit /b 1
+    "%BUILD_DIR%\WclarTests.exe" || exit /b 1
+)
 cmake --install "%BUILD_DIR%" --prefix dist || exit /b 1
 exit /b 0

@@ -245,6 +245,12 @@ struct DialogPanel {
     int inset=0;
     int commandRow=0;
     bool styleChanged=false;
+    struct IndexWork {
+        IndexUsage usage;
+        std::atomic_bool ready=false;
+    };
+    std::shared_ptr<IndexWork> indexWork;
+    IndexUsage indexUsage;
     HWND dialog{};
     DialogShade shade;
     HDC background{};
@@ -379,8 +385,9 @@ struct DialogPanel {
                 const int y=80+((id-ID_FIND_FAST)%3)*52;
                 button(id,box(22,y,410,y+44));
             }
-            button(ID_INDEX_SKIP,box(22,236,410,280));
-            button(ID_INDEX_RESET,box(22,288,410,332));
+            button(ID_INDEX_CACHE,box(22,236,410,280));
+            button(ID_INDEX_SKIP,box(22,288,410,332));
+            button(ID_INDEX_RESET,box(22,340,410,384));
             button(ID_HISTORY_PAGE,box(102,269,330,311));
             button(ID_MOTION,box(22,370,212,408));
             button(ID_TINT,box(220,370,410,408));
@@ -627,6 +634,13 @@ struct DialogPanel {
             ShowWindow(GetDlgItem(dialog,id),page==section?SW_SHOWNA:SW_HIDE);
         }
         for (int id:{ID_FIND_FAST,ID_FIND_QUERY}) EnableWindow(GetDlgItem(dialog,id),owner.tool==Tool::Browse);
+        if (page==ID_SEARCH_PAGE) {
+            const auto title=wstring(tr(Text::IndexUsage))+L"    "+
+                (indexWork?L"…":formatSize(indexUsage.bytes))+L" / "+to_wstring(indexLimitMiB.load())+L" MiB";
+            SetDlgItemTextW(dialog,ID_INDEX_CACHE,title.c_str());
+        }
+        ShowWindow(GetDlgItem(dialog,ID_INDEX_CACHE),page==ID_SEARCH_PAGE?SW_SHOWNA:SW_HIDE);
+        EnableWindow(GetDlgItem(dialog,ID_INDEX_CACHE),!indexWork);
         SetDlgItemTextW(dialog,ID_INDEX_SKIP,tr(Text::IndexSkip));
         SetDlgItemTextW(dialog,ID_INDEX_RESET,tr(Text::IndexReset));
         ShowWindow(GetDlgItem(dialog,ID_INDEX_SKIP),page==ID_SEARCH_PAGE?SW_SHOWNA:SW_HIDE);
@@ -701,6 +715,39 @@ struct DialogPanel {
         if (std::ranges::find(sections,id)!=std::end(sections)) page=id;
         if (id==ID_SIZE_PAGE) EnableWindow(GetDlgItem(dialog,ID_CLEAR_SIZE),TRUE);
         if (id==ID_HISTORY_PAGE) return updateAction(ID_UPDATE_HISTORY);
+        if (id==ID_SEARCH_PAGE || id==ID_INDEX_CACHE) {
+            auto action=IndexAction::Measure;
+            if (id==ID_INDEX_CACHE) {
+                const auto menu=CreatePopupMenu();
+                AppendMenuW(menu,MF_STRING,1,tr(Text::IndexClean));
+                AppendMenuW(menu,MF_STRING,2,tr(Text::IndexClear));
+                AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+                for (const auto limit:indexLimits) {
+                    const auto title=wstring(tr(Text::IndexLimit))+L"  "+to_wstring(limit)+L" MiB";
+                    AppendMenuW(menu,limit==indexLimitMiB?MF_CHECKED:MF_STRING,limit,title.c_str());
+                }
+                RECT rect;
+                GetWindowRect(GetDlgItem(dialog,id),&rect);
+                const auto choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,rect.left,rect.bottom,0,dialog,nullptr);
+                DestroyMenu(menu);
+                if (!choice) return;
+                if (choice==2 && MessageBoxW(dialog,tr(Text::IndexClearAsk),tr(Text::IndexUsage),
+                    MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES) return;
+                action=choice==1?IndexAction::Clean:choice==2?IndexAction::Clear:IndexAction::Trim;
+                if (action==IndexAction::Trim) {
+                    indexLimitMiB=choice;
+                    owner.saveSettings(L"indexLimitMiB");
+                }
+            }
+            if (!indexWork) {
+                indexWork=std::make_shared<IndexWork>();
+                std::thread([work=indexWork,action,cache=Window::data/L"Index"] {
+                    work->usage=manageIndexes(cache,action);
+                    work->ready=true;
+                }).detach();
+                SetTimer(dialog,3,100,nullptr);
+            }
+        }
         if (id==ID_INDEX_SKIP || id==ID_INDEX_RESET) {
             const auto rules=id==ID_INDEX_SKIP?prompt(dialog,tr(Text::IndexRuleHint),owner.indexExclusions):wstring{};
             if (id==ID_INDEX_SKIP && rules.empty()) return;
@@ -809,18 +856,12 @@ struct DialogPanel {
             }
             if (!tab) {
                 owner.startSpace=chosen==1?L"":owner.spaces[chosen-2].name;
+                if (chosen>1) owner.reopenWindows=false;
                 owner.saveSettings(L"startupSpace");
-                if (chosen>1 && owner.reopenWindows) {
-                    owner.reopenWindows=false;
-                    owner.saveSettings(L"reopenWindows");
-                }
             }
         }
         if (id==ID_REOPEN) {
-            if (!owner.reopenWindows && !owner.startSpace.empty()) {
-                owner.startSpace.clear();
-                owner.saveSettings(L"startupSpace");
-            }
+            if (!owner.reopenWindows) owner.startSpace.clear();
             owner.reopenWindows=!owner.reopenWindows;
             owner.saveSettings(L"reopenWindows");
         }
@@ -952,7 +993,7 @@ struct DialogPanel {
                 label(dc,r,controlText(draw.hwndItem),id==page?owner.strong:owner.font,id==page?ink:muted);
                 return;
             }
-            if ((id>=ID_MOTION && id<=ID_HISTORY_PAGE) || id==ID_TAB_DEFAULT || id==ID_START_SPACE || id==ID_INDEX_SKIP || id==ID_INDEX_RESET) {
+            if ((id>=ID_MOTION && id<=ID_HISTORY_PAGE) || id==ID_TAB_DEFAULT || id==ID_START_SPACE || id==ID_INDEX_SKIP || id==ID_INDEX_RESET || id==ID_INDEX_CACHE) {
                 owner.glass(dc,r,Material::Input);
                 if (id==ID_TINT) {
                     const int x=r.right-px(19),y=r.bottom/2;
@@ -1110,6 +1151,14 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         return TRUE;
     }
     case WM_TIMER:
+        if (w==3 && sheet.indexWork && sheet.indexWork->ready) {
+            KillTimer(dialog,3);
+            sheet.indexUsage=sheet.indexWork->usage;
+            sheet.indexWork.reset();
+            sheet.updateSettings();
+            if (sheet.indexUsage.errors) showError(dialog,tr(Text::IndexCleanError));
+            return TRUE;
+        }
         if (w==2 && sheet.skipped && !sheet.result) {
             sheet.skipped->tick();
             return TRUE;
@@ -1149,7 +1198,7 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             }
         }
         if (sheet.page==ID_SEARCH_PAGE && !sheet.owner.indexExclusions.empty())
-            label(dc,sheet.box(29,337,403,369),sheet.owner.indexExclusions,sheet.owner.captionFont,muted,DT_PATH_ELLIPSIS);
+            label(dc,sheet.box(29,385,403,418),sheet.owner.indexExclusions,sheet.owner.captionFont,muted,DT_PATH_ELLIPSIS);
         if (sheet.page==ID_APPEARANCE) {
             const auto& window=sheet.owner;
             label(dc,sheet.box(28,51,394,74),tr(Text::Wallpaper),window.captionFont,muted);

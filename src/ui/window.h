@@ -50,7 +50,8 @@ enum Command {
     PasteLink, QueueMenu, UnlockDrive, ListOnly, EditQuickAccess, MoreResults, QuickMenu, GroupParent, ShareFiles, EditTitle, EditAuthor, EditRating,
     SaveSearch, LoadSearch, RemoveSearch, SyncFolders, FileHashes, RemoteConnections, RemoteUpload, RemoteDownload, EditColumnFilter, ClearCriterion,
     PairNav, SwapViews, FlatFiles, ExportRows, ExportPicked, FileTimes, HardLink, SymbolicLink, Junction, CompareOptions,
-    FitImage, OriginalImage, RotateImage, PanImage, TextOptions, FindPreview, WrapPreview, NumberPreview
+    FitImage, OriginalImage, RotateImage, PanImage, TextOptions, FindPreview, WrapPreview, NumberPreview,
+    RetryFailed, FilterFailures
 };
 
 struct CommandOption {
@@ -329,6 +330,7 @@ struct FolderSync {
         FILETIME modified,oldModified;
         bool directory,replace;
         std::string remoteTag;
+        FileIdentity sourceFile,targetFile;
     };
     Path root;
     vector<Item> items;
@@ -350,8 +352,7 @@ struct Job {
     TagMap savedTags;
     bool disconnected=false;
     unsigned number=0;
-    DWORD retryVolume=0;
-    Bytes retryId=0;
+    vector<FileIdentity> retryFiles;
     std::shared_ptr<Attachments> attachments;
     Path archiveMember;
     std::shared_ptr<FolderSync> sync;
@@ -379,6 +380,13 @@ struct Result {
     std::shared_ptr<const Retry> retry;
     DWORD volume=0;
     Bytes id=0;
+    enum Outcome { Success, Skipped, Failure };
+    Outcome outcome() const {
+        if (state==Text::Completed) return Success;
+        if (state==Text::Skipped || state==Text::Cancelled || state==Text::NotRun ||
+            state==Text::ZipCanceled || state==Text::ExtractCanceled) return Skipped;
+        return Failure;
+    }
     wstring message() const { return tr(state)+detail; }
 };
 bool shareBusy(const Path& path);
@@ -398,6 +406,7 @@ struct Transfer {
     ULONGLONG deadline=0;
     bool progress(Bytes value);
     std::atomic_uint work=0,completedWork=0;
+    std::atomic_uint preparing=0;
     bool proceed() {
         paused.wait(true);
         return !cancelled;
@@ -542,7 +551,9 @@ struct Window {
     Path quickTarget;
     PinIDs pinIDs;
     bool pinUnavailable(const Path& path) const;
-    void retryTask();
+    void retryTask(bool all=false);
+    void displayTasks();
+    void recordResults(const Job& job,vector<Result>& incoming);
     unsigned nextJob=0;
     void paste(const Path& destination,bool link);
     void virtualPaste(const Path& destination);
@@ -608,6 +619,9 @@ struct Window {
     void transferNotice(bool show);
     bool revealTransfer=false;
     vector<Result> history;
+    vector<size_t> taskRows;
+    std::array<size_t,3> taskTotals{};
+    bool failuresOnly=false;
     inline static std::deque<FileEdit> undo, redo;
     inline static unsigned long long editRevision=0;
     static bool historyBusy();

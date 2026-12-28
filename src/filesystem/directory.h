@@ -128,6 +128,14 @@ struct Batch {
 
 struct Watch;
 
+template<size_t MaxWorkers=4,class Work>
+void runWorkers(size_t tasks,const Work& work) {
+    std::jthread helpers[MaxWorkers-1];
+    const auto count=tasks<2?1:std::min<size_t>({MaxWorkers,std::thread::hardware_concurrency(),tasks});
+    for (size_t i=1;i<count;++i) helpers[i-1]=std::jthread(work);
+    work();
+}
+
 inline constexpr size_t searchPage=10000;
 
 struct Scan {
@@ -186,13 +194,14 @@ struct SearchPage {
     void prepare();
     bool finish(bool mixFolders=false);
     ~SearchPage() { if (SUCCEEDED(apartment)) CoUninitialize(); }
-    void consider(Entry& entry);
+    bool before(const Entry& a,const Entry& b) const;
+    const Entry* consider(Entry& entry);
 };
 
 bool containsText(const Entry& entry,const wstring& content,Scan& scan,unsigned& skipped);
 void mergeChanges(vector<const Entry*>& rows,Batch& changes,int column,bool descending,bool mixed);
 bool sortRows(vector<const Entry*>& rows, int column, bool descending, HANDLE cancelled, bool mixFolders=false,
-              const MediaValues* media=nullptr);
+              const MediaValues* media=nullptr,bool parallel=false);
 bool matchesName(const wstring& name,const wstring& filter);
 wstring attributeText(DWORD flags);
 bool smbUnreachable(const Path& path);

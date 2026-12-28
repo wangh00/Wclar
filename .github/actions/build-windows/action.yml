@@ -28,4 +28,4 @@ runs:
       shell: pwsh
       env:
         WCLAR_REMOTE_CACHE_HIT: ${{ steps.remote.outputs.cache-hit == 'true' }}
-      run: .\scripts\build.cmd
+      run: .\scripts\build.cmd --test

@@ -8,6 +8,7 @@
 #include <winnetwk.h>
 #include <unordered_map>
 #include <optional>
+#include <set>
 
 using namespace Microsoft::WRL;
 
@@ -130,6 +131,18 @@ public:
     IFACEMETHODIMP ResumeTimer() override { return S_OK; }
 };
 
+template<class FileData>
+static Bytes contentStamp(const Path& parent,std::wstring_view name,const FileData& item) {
+    Bytes stamp=std::hash<Path>{}(parent);
+    const auto add=[&](Bytes value){stamp=(stamp^value)*1099511628211ULL;};
+    add(std::hash<std::wstring_view>{}(name));
+    add(item.dwFileAttributes);
+    add((Bytes(item.nFileSizeHigh)<<32)|item.nFileSizeLow);
+    add((Bytes(item.ftLastWriteTime.dwHighDateTime)<<32)|item.ftLastWriteTime.dwLowDateTime);
+    add((Bytes(item.ftCreationTime.dwHighDateTime)<<32)|item.ftCreationTime.dwLowDateTime);
+    return stamp;
+}
+
 static bool captureCreated(const Path& path,Change& change,Transfer* task=nullptr) {
     BY_HANDLE_FILE_INFORMATION attributes;
     if (!identity(path,change.volume,change.id,&attributes)) return false;
@@ -149,21 +162,13 @@ static bool captureCreated(const Path& path,Change& change,Transfer* task=nullpt
         if (handle==INVALID_HANDLE_VALUE) return false;
         const auto close=[](HANDLE find){FindClose(find);};
         const std::unique_ptr<void,decltype(close)> find(handle,close);
-        const auto parent=std::hash<Path>{}(folder);
         do {
             if (!task->proceed()) return false;
             if (!wcscmp(item.cFileName,L".") || !wcscmp(item.cFileName,L"..")) continue;
             const auto flags=item.dwFileAttributes;
             if ((flags&FILE_ATTRIBUTE_DIRECTORY) && !(flags&FILE_ATTRIBUTE_REPARSE_POINT))
                 pending.push_back(folder/item.cFileName);
-            Bytes stamp=parent;
-            const auto add=[&](Bytes value){stamp=(stamp^value)*1099511628211ULL;};
-            add(std::hash<std::wstring_view>{}(item.cFileName));
-            add(flags);
-            add((Bytes(item.nFileSizeHigh)<<32)|item.nFileSizeLow);
-            add((Bytes(item.ftLastWriteTime.dwHighDateTime)<<32)|item.ftLastWriteTime.dwLowDateTime);
-            add((Bytes(item.ftCreationTime.dwHighDateTime)<<32)|item.ftCreationTime.dwLowDateTime);
-            change.contents+=stamp;
+            change.contents+=contentStamp(folder,item.cFileName,item);
         } while (FindNextFileW(handle,&item));
         if (GetLastError()!=ERROR_NO_MORE_FILES) return false;
     }
@@ -512,6 +517,12 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
     folders.push_back({{},info.ftLastWriteTime});
     Bytes total=0;
     const DWORD excluded=specialFiles|FILE_ATTRIBUTE_SYSTEM|((move || purge)?FILE_ATTRIBUTE_READONLY:0);
+    struct Preparation {
+        Transfer& task;
+        ~Preparation(){task.preparing=0;}
+    } preparation{transfer};
+    transfer.showFile(source.c_str());
+    transfer.preparing=1;
     // Finish checking the tree before creating anything so Shell can handle special items intact.
     for (size_t i=0;i<folders.size();++i) {
         const auto path=i?source/folders[i].relative:source;
@@ -534,6 +545,8 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
         do {
             if (!transfer.proceed()) return ERROR_CANCELLED;
             if (!wcscmp(item.cFileName,L".") || !wcscmp(item.cFileName,L"..")) continue;
+            const auto discovered=folders.size()+files.size();
+            if (discovered%128==0) transfer.preparing=unsigned(discovered);
             if (item.dwFileAttributes&excluded || (purge && !validName(item.cFileName))) return std::nullopt;
             if (item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
                 folders.push_back({folders[i].relative/item.cFileName,item.ftLastWriteTime});
@@ -546,6 +559,7 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
         if (GetLastError()!=ERROR_NO_MORE_FILES) return std::nullopt;
     }
 
+    transfer.preparing=0;
     if (!transfer.proceed()) return ERROR_CANCELLED;
     if (purge) {
         const bool showTree=transfer.results.size()==1;
@@ -573,6 +587,19 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
     }
     if (!CreateDirectoryExW(source.c_str(),target.c_str(),nullptr)) return std::nullopt;
     if (transfer.results.size()==1) transfer.total=total;
+    // Only include entries created by this copy in the undo snapshot.
+    Change created;
+    const bool snapshot=!move && batch!=FileBatch::Smb && captureCreated(target,created);
+    std::atomic<Bytes> contents=0;
+    std::atomic_bool complete=true;
+    const auto remember=[&](const Path& output) {
+        WIN32_FILE_ATTRIBUTE_DATA attributes;
+        if (!GetFileAttributesExW(output.c_str(),GetFileExInfoStandard,&attributes)) {
+            complete=false;
+            return;
+        }
+        contents+=contentStamp(output.parent_path(),output.filename().native(),attributes);
+    };
     for (size_t i=1;i<folders.size();++i) {
         if (!transfer.proceed()) return ERROR_CANCELLED;
         const auto& relative=folders[i].relative;
@@ -613,7 +640,9 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
     const auto copy=[&](size_t index) {
         const auto& file=files[order.empty()?index:order[index]];
         const auto relative=folders[file.parent].relative/file.name;
-        const auto code=transferFile(source/relative,target/relative,move,transfer,batch==FileBatch::Smb?file.size:0);
+        const auto output=target/relative;
+        const auto code=transferFile(source/relative,output,move,transfer,batch==FileBatch::Smb?file.size:0);
+        if (!code && snapshot) remember(output);
         if (code) error=code;
         return code==ERROR_SUCCESS;
     };
@@ -631,6 +660,7 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
         }
         if (!SetFileTime(directory,nullptr,nullptr,&folder.modified)) error=GetLastError();
         CloseHandle(directory);
+        if (snapshot && !folder.relative.empty()) remember(output);
         if (error || !move) return !error;
         const auto input=folder.relative.empty()?source:source/folder.relative;
         if (!RemoveDirectoryW(input.c_str())) error=GetLastError();
@@ -638,6 +668,10 @@ static std::optional<DWORD> transferTree(const Path& source,const Path& target,b
     };
     const auto finishBatch=batch==FileBatch::Smb && !move?FileBatch::Smb:FileBatch::Sequential;
     runFileWorkers(folders.size(),finishBatch,transfer,finishFolder);
+    if (snapshot && complete && !error && !transfer.cancelled) {
+        created.contents=contents.load();
+        transfer.created.push_back(std::move(created));
+    }
     return transfer.cancelled?ERROR_CANCELLED:error.load();
 }
 
@@ -647,11 +681,12 @@ static DWORD syncItem(const Job& job,size_t index,Transfer& transfer,Result& row
     const auto target=job.target/relative;
     constexpr DWORD skip=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|
                          FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    const auto matches=[&](const Path& path,Bytes size,FILETIME modified) {
-        WIN32_FILE_ATTRIBUTE_DATA data;
-        if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&data) || (data.dwFileAttributes&skip)) return false;
+    const auto matches=[&](const Path& path,const FileIdentity& expected,Bytes size,FILETIME modified) {
+        FileIdentity current;
+        BY_HANDLE_FILE_INFORMATION data{};
+        if (!identity(path,current.volume,current.id,&data) || (data.dwFileAttributes&skip)) return false;
         if (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) return item.directory;
-        return !item.directory && ((Bytes(data.nFileSizeHigh)<<32)|data.nFileSizeLow)==size &&
+        return !item.directory && current==expected && ((Bytes(data.nFileSizeHigh)<<32)|data.nFileSizeLow)==size &&
                !CompareFileTime(&data.ftLastWriteTime,&modified);
     };
     auto sourceParent=job.sync->root;
@@ -668,7 +703,7 @@ static DWORD syncItem(const Job& job,size_t index,Transfer& transfer,Result& row
         }
         if ((flags&(skip|FILE_ATTRIBUTE_DIRECTORY))!=FILE_ATTRIBUTE_DIRECTORY) return ERROR_FILE_INVALID;
     }
-    if (!matches(row.source,item.size,item.modified)) return ERROR_FILE_INVALID;
+    if (!matches(row.source,item.sourceFile,item.size,item.modified)) return ERROR_FILE_INVALID;
     if (item.directory) {
         if (!CreateDirectoryW(target.c_str(),nullptr)) return GetLastError();
         row.actual=target;
@@ -684,8 +719,8 @@ static DWORD syncItem(const Job& job,size_t index,Transfer& transfer,Result& row
     if (!CopyFileExW(row.source.c_str(),pending.c_str(),copyProgress,&progress,nullptr,COPY_FILE_FAIL_IF_EXISTS))
         return GetLastError();
     // Commit only a complete copy. A file created after comparison must never be overwritten.
-    const bool unchanged=matches(row.source,item.size,item.modified) &&
-        (!item.replace || matches(target,item.oldSize,item.oldModified));
+    const bool unchanged=matches(row.source,item.sourceFile,item.size,item.modified) &&
+        (!item.replace || matches(target,item.targetFile,item.oldSize,item.oldModified));
     if (!transfer.cancelled && unchanged && MoveFileExW(pending.c_str(),target.c_str(),item.replace?MOVEFILE_REPLACE_EXISTING:0)) {
         row.actual=target;
         return ERROR_SUCCESS;
@@ -895,6 +930,13 @@ void runTransfer(HWND hwnd,Job job,std::shared_ptr<Transfer> transfer) {
             BY_HANDLE_FILE_INFORMATION localInfo{};
             const auto& info=fromShare?remoteInfo[i]:localInfo;
             const bool known=fromShare?row.id!=0:!transfer->cancelled && identity(path,row.volume,row.id,&localInfo);
+            if (!job.retryFiles.empty() && !transfer->cancelled &&
+                (!known || FileIdentity{row.volume,row.id}!=job.retryFiles[i])) {
+                row.state=Text::SourceChanged;
+                regular=false;
+                ++transfer->done;
+                continue;
+            }
             oneRoot=oneRoot && path.root_path()==sourceRoot &&
                 (!fromShare || PathIsSameRootW(path.c_str(),job.sources.front().c_str()));
             regular=regular && known && !(info.dwFileAttributes&specialFiles);
@@ -915,10 +957,8 @@ void runTransfer(HWND hwnd,Job job,std::shared_ptr<Transfer> transfer) {
                 smallFiles=smallFiles && size<=1024*1024;
             }
         }
-        const auto& first=transfer->results.front();
-        if (job.retryId && (first.volume!=job.retryVolume || first.id!=job.retryId)) {
+        if (transfer->done==job.sources.size()) {
             std::lock_guard guard(transfer->lock);
-            transfer->results.front().state=Text::SourceChanged;
             PostMessageW(hwnd,TransferReady,job.number,0);
             return;
         }
@@ -928,7 +968,8 @@ void runTransfer(HWND hwnd,Job job,std::shared_ptr<Transfer> transfer) {
         const auto reason=transfer->cancelled?Text::Cancelled:Text::PathBusy;
         if (transfer->results.empty())
             for (const auto& source:job.sources) transfer->results.push_back({reason,source});
-        for (auto& row:transfer->results) row.state=reason;
+        for (auto& row:transfer->results)
+            if (row.state!=Text::SourceChanged) row.state=reason;
         PostMessageW(hwnd,TransferReady,job.number,0);
         return;
     }
@@ -1065,7 +1106,10 @@ void runTransfer(HWND hwnd,Job job,std::shared_ptr<Transfer> transfer) {
             if (*code && transfer->cancelled) break;
             row.state=*code?Text::Failed:Text::Completed;
             if (*code) row.detail=errorText(*code);
-            if (!*code) row.actual=path;
+            if (!*code) {
+                row.actual=path;
+                if (!crossMove && batch!=FileBatch::Smb) fresh.erase(lower(path.native()));
+            }
             ++transfer->completedWork;
             ++transfer->done;
         }
@@ -1318,7 +1362,11 @@ struct TransferPlan {
             const auto root=path.root_path();
             if (PathIsUNCW(path.c_str()) || GetDriveTypeW(root.c_str())==DRIVE_REMOTE)
                 return Path(shareRoot(path)).root_name().native();
-            const auto volume=CreateFileW((L"\\\\.\\"+root.root_name().native()).c_str(),0,
+            auto drive=root.root_name().native();
+            wchar_t device[32768];
+            if (QueryDosDeviceW(drive.c_str(),device,ARRAYSIZE(device)) &&
+                !wcsncmp(device,L"\\??\\",4) && device[5]==L':') drive.assign(device+4,2);
+            const auto volume=CreateFileW((L"\\\\.\\"+drive).c_str(),0,
                 FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
             STORAGE_DEVICE_NUMBER number{};
             DWORD bytes=0;
@@ -1398,7 +1446,10 @@ void Window::queue(Job job) {
         }
     }
     if (!job.playback && conflicts(job,this)) return showError(hwnd,tr(Text::PathBusy));
-    if (jobs.empty()) folderSizes.transfer(true);
+    if (jobs.empty()) {
+        taskTotals={};
+        folderSizes.transfer(true);
+    }
     job.number=++nextJob;
     job.progress=std::make_shared<Transfer>();
     jobs.push_back(std::move(job));
@@ -1420,21 +1471,95 @@ void Window::transferProgress() {
     taskbar->SetProgressState(hwnd,transfer->paused?TBPF_PAUSED:state);
 }
 
-void Window::retryTask() {
-    if (transfer || ListView_GetSelectedCount(log)!=1) return;
-    auto& row=history[ListView_GetNextItem(log,-1,LVNI_SELECTED)];
-    if (!row.retry) return;
-    const auto& retry=*row.retry;
-    const auto sequence=GetClipboardSequenceNumber();
-    if (retry.action==Cut) syncCutPaths();
-    const bool cut=retry.action==Cut && std::binary_search(cutPaths.begin(),cutPaths.end(),row.source,PathOrder{});
-    Job job{retry.action,{row.source},retry.target,cut?sequence:0};
-    job.retryVolume=row.volume;
-    job.retryId=row.id;
-    job.remoteRevision=retry.remoteRevision;
-    job.retryRemote=retry.remoteRevision!=0;
-    queue(std::move(job));
-    if (transfer) row.retry.reset();
+void Window::displayTasks() {
+    ListView_SetItemCount(log,0);
+    taskRows.clear();
+    int retryRow=-1;
+    for (size_t i=0;i<history.size();++i) {
+        const auto& row=history[i];
+        if (failuresOnly && row.outcome()!=Result::Failure) continue;
+        if (row.retry) retryRow=int(taskRows.size());
+        taskRows.push_back(i);
+    }
+    ListView_SetItemCount(log,int(taskRows.size()));
+    if (retryRow>=0)
+        ListView_SetItemState(log,retryRow,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    if (!taskRows.empty()) ListView_EnsureVisible(log,retryRow>=0?retryRow:int(taskRows.size())-1,FALSE);
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
+
+void Window::recordResults(const Job& job,vector<Result>& incoming) {
+    std::array<size_t,3> counts{};
+    for (const auto& row:history) ++counts[row.outcome()];
+    for (const auto& row:incoming) {
+        ++counts[row.outcome()];
+        ++taskTotals[row.outcome()];
+    }
+    // Evict oldest successes first, then skips, and only then failures.
+    const auto historyLimit=std::max<size_t>(1000,taskTotals[Result::Failure]);
+    const auto total=history.size()+incoming.size();
+    size_t discard=total>historyLimit?total-historyLimit:0;
+    for (auto& count:counts) {
+        count=std::min(count,discard);
+        discard-=count;
+    }
+    const auto evict=[&](const Result& row) {
+        auto& remaining=counts[row.outcome()];
+        if (!remaining) return false;
+        --remaining;
+        return true;
+    };
+    std::erase_if(history,evict);
+    std::shared_ptr<Result::Retry> retry;
+    for (auto& row:incoming) {
+        if (evict(row)) continue;
+        const bool remoteCopy=job.action==Copy && !job.sync && (isRemote(job.target) || isRemote(row.source));
+        if ((row.id || remoteCopy) && (job.action==Copy || job.action==Cut) && !job.playback && !job.disconnected &&
+            (row.state==Text::Failed || row.state==Text::PathBusy)) {
+            if (!retry) retry=std::make_shared<Result::Retry>(job.action,job.target,job.remoteRevision);
+            row.retry=retry;
+        }
+        history.push_back(std::move(row));
+    }
+    if (taskTotals[Result::Failure] || taskTotals[Result::Skipped]) tasks=true;
+    displayTasks();
+}
+
+void Window::retryTask(bool all) {
+    if (transfer || (!all && ListView_GetSelectedCount(log)!=1)) return;
+    const auto selected=all?history.size():taskRows[ListView_GetNextItem(log,-1,LVNI_SELECTED)];
+    struct RetryGroup {
+        std::shared_ptr<const Result::Retry> retry;
+        Job job;
+    };
+    vector<RetryGroup> groups;
+    for (size_t i=0;i<history.size();++i) {
+        const auto& row=history[i];
+        const auto& retry=row.retry;
+        if (!retry || (!all && selected!=i)) continue;
+        if (groups.empty() || groups.back().retry!=retry) {
+            groups.push_back({retry,Job{retry->action,{},retry->target}});
+            auto& job=groups.back().job;
+            job.remoteRevision=retry->remoteRevision;
+            job.retryRemote=retry->remoteRevision!=0;
+            if (retry->action==Cut) syncCutPaths();
+        }
+        auto& job=groups.back().job;
+        job.sources.push_back(row.source);
+        if (!job.retryRemote) job.retryFiles.push_back({row.volume,row.id});
+        if (retry->action==Cut && std::binary_search(cutPaths.begin(),cutPaths.end(),row.source,PathOrder{}))
+            job.clipboardSequence=GetClipboardSequenceNumber();
+    }
+    // Enqueuing can display a conflict dialog and dispatch completions from earlier groups.
+    for (auto& group:groups) {
+        const auto previous=nextJob;
+        queue(std::move(group.job));
+        if (previous==nextJob) continue;
+        if (!all) history[selected].retry.reset();
+        if (all)
+            for (auto& row:history)
+                if (row.retry==group.retry) row.retry.reset();
+    }
 }
 
 void Window::runNext() {
@@ -1504,6 +1629,7 @@ void Window::runNext() {
         job.progress->limit=transferLimit;
         ++running;
         std::thread(runTransfer,hwnd,job,job.progress).detach();
+        if (running>1 && tasks) layout();
         InvalidateRect(hwnd,nullptr,FALSE);
         if (!ordinary(job)) break;
     }
@@ -1652,48 +1778,16 @@ void Window::finishJob(unsigned number) {
         if (job.clipboardSequence && completed && GetClipboardSequenceNumber()==job.clipboardSequence) {
             pendingClipboard=job.clipboardSequence;
             remainingCut.clear();
-            if (job.sources.size()==1 && cutPaths.size()>1) {
+            if (!job.retryFiles.empty()) {
+                const std::set<Path,PathOrder> attempted(job.sources.begin(),job.sources.end());
                 for (const auto& path:cutPaths)
-                    if (_wcsicmp(path.c_str(),job.sources.front().c_str())) remainingCut.push_back(path);
+                    if (!attempted.contains(path)) remainingCut.push_back(path);
             }
             for (const auto& row:completedJob->results)
                 if (row.state!=Text::Completed) remainingCut.push_back(row.source);
             updateCutClipboard();
         }
-        SendMessageW(log,WM_SETREDRAW,FALSE,0);
-        std::shared_ptr<Result::Retry> retry;
-        int failedRow=-1;
-        constexpr size_t historyLimit=1000;
-        const auto incoming=completedJob->results.size();
-        const auto discard=history.size()+incoming>historyLimit?history.size()+incoming-historyLimit:0;
-        const auto old=std::min(discard,history.size());
-        for (size_t i=0;i<old;++i) ListView_DeleteItem(log,0);
-        history.erase(history.begin(),history.begin()+old);
-        for (auto it=completedJob->results.begin()+(discard-old);it!=completedJob->results.end();++it) {
-            auto& row=*it;
-            const bool remoteCopy=job.action==Copy && !job.sync && (isRemote(job.target) || isRemote(row.source));
-            if ((row.id || remoteCopy) && (job.action==Copy || job.action==Cut) && !job.playback && !job.disconnected &&
-                (row.state==Text::Failed || row.state==Text::PathBusy)) {
-                if (!retry) retry=std::make_shared<Result::Retry>(job.action,job.target,job.remoteRevision);
-                row.retry=retry;
-                failedRow=int(history.size());
-            }
-            if (row.state!=Text::Completed) tasks=true;
-            LVITEMW item{LVIF_TEXT};
-            item.iItem=int(history.size());
-            auto message=row.message();
-            item.pszText=message.data();
-            ListView_InsertItem(log,&item);
-            ListView_SetItemText(log,item.iItem,1,const_cast<LPWSTR>(row.source.c_str()));
-            ListView_SetItemText(log,item.iItem,2,const_cast<LPWSTR>(row.actual.c_str()));
-            history.push_back(std::move(row));
-        }
-        if (failedRow>=0) {
-            ListView_SetItemState(log,-1,0,LVIS_SELECTED);
-            ListView_SetItemState(log,failedRow,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
-        }
-        SendMessageW(log,WM_SETREDRAW,TRUE,0);
-        ListView_EnsureVisible(log,failedRow>=0?failedRow:int(history.size())-1,FALSE);
+        recordResults(job,completedJob->results);
     }
     completedJob->reservation.reset();
     const bool primary=transfer==completedJob;

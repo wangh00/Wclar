@@ -73,15 +73,27 @@ bool save(const Path& file,const Catalog& index) {
 }
 
 bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
-    std::ifstream input(file,std::ios::binary|std::ios::ate);
-    if (!input) return false;
-    auto left=std::streamoff(input.tellg());
-    input.seekg(0);
+    const auto handle=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
+                                  nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (handle==INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size;
+    const auto mapping=GetFileSizeEx(handle,&size) && size.QuadPart>=LONGLONG(sizeof(FileHeader))
+        ? CreateFileMappingW(handle,nullptr,PAGE_READONLY,0,0,nullptr) : nullptr;
+    CloseHandle(handle);
+    if (!mapping) return false;
+    const auto view=MapViewOfFile(mapping,FILE_MAP_READ,0,0,0);
+    CloseHandle(mapping);
+    if (!view) return false;
+    const std::unique_ptr<void,decltype(&UnmapViewOfFile)> mapped(view,UnmapViewOfFile);
+    auto cursor=static_cast<const BYTE*>(view);
+    auto left=size_t(size.QuadPart);
     const auto read=[&](auto* data,size_t count) {
-        const auto bytes=std::streamoff(sizeof(*data)*count);
+        const auto bytes=sizeof(*data)*count;
         if (bytes>left) return false;
+        if (bytes) memcpy(data,cursor,bytes);
+        cursor+=bytes;
         left-=bytes;
-        return bool(input.read(reinterpret_cast<char*>(data),bytes));
+        return true;
     };
     FileHeader header;
     if (!read(&header,1)) return false;
@@ -126,7 +138,9 @@ bool load(const Path& file,Catalog& index,bool volumeAccess,bool& migrated) {
             if (end<=item.offset || end>group.characters || end-item.offset>255) return false;
             const auto name=folder.name(item);
             if (!migrated) folder.nameMask|=item.mask;
-            if (name==L"." || name==L".." || name.find_first_of(L"\\/:",0,4)!=name.npos) return false;
+            if (name==L"." || name==L"..") return false;
+            for (const auto ch:name)
+                if (!ch || ch==L'\\' || ch==L'/' || ch==L':') return false;
             if (legacyHidden && (item.attributes&FILE_ATTRIBUTE_DIRECTORY) && (item.attributes&FILE_ATTRIBUTE_HIDDEN))
                 hiddenFolders.emplace(folder.path/name,visibilityOf(item.attributes));
         }
@@ -356,6 +370,64 @@ bool update(Catalog& index,const ChangedPaths& paths,const Path& excluded,const 
 }
 
 
+IndexUsage manageIndexes(const Path& cache,IndexAction action) {
+    struct Snapshot { Path path; Bytes size,used; };
+    IndexUsage usage;
+    vector<Snapshot> files;
+    WIN32_FIND_DATAW item;
+    const auto find=FindFirstFileW((cache/L"*.mfi").c_str(),&item);
+    if (find==INVALID_HANDLE_VALUE) {
+        const auto code=GetLastError();
+        if (code!=ERROR_FILE_NOT_FOUND && code!=ERROR_PATH_NOT_FOUND) ++usage.errors;
+        return usage;
+    }
+    const auto time=[](FILETIME value) {return (Bytes(value.dwHighDateTime)<<32)|value.dwLowDateTime;};
+    do {
+        if (item.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const std::wstring_view name=item.cFileName;
+        if (!name.ends_with(L".mfi") || name.size()==4 || name.find_first_not_of(L"0123456789")!=name.size()-4) continue;
+        const Bytes size=(Bytes(item.nFileSizeHigh)<<32)|item.nFileSizeLow;
+        usage.bytes+=size;
+        if (action!=IndexAction::Measure)
+            files.push_back({cache/item.cFileName,size,std::max(time(item.ftLastAccessTime),time(item.ftLastWriteTime))});
+    } while (FindNextFileW(find,&item));
+    if (GetLastError()!=ERROR_NO_MORE_FILES) ++usage.errors;
+    FindClose(find);
+    if (files.empty()) return usage;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    constexpr Bytes lifetime=30ULL*86400*10000000;
+    const auto limit=Bytes(indexLimitMiB.load())<<20;
+    const auto invalid=[](const Path& file) {
+        std::ifstream input(file,std::ios::binary);
+        if (!input) return false;
+        FileHeader header{};
+        if (!input.read(reinterpret_cast<char*>(&header),sizeof(header)) ||
+            header.version<0x4d464d04 || header.version>FileHeader{}.version ||
+            !header.rootLength || header.rootLength>32767 || !header.folders) return true;
+        wstring root(header.rootLength,0);
+        if (!input.read(reinterpret_cast<char*>(root.data()),root.size()*sizeof(wchar_t))) return true;
+        const Path path(root);
+        if (!path.is_absolute()) return true;
+        if (PathIsUNCW(root.c_str()) || GetDriveTypeW(path.root_path().c_str())!=DRIVE_FIXED) return false;
+        const auto attributes=GetFileAttributesW(root.c_str());
+        if (attributes!=INVALID_FILE_ATTRIBUTES) return !(attributes&FILE_ATTRIBUTE_DIRECTORY);
+        const auto code=GetLastError();
+        return code==ERROR_FILE_NOT_FOUND || code==ERROR_PATH_NOT_FOUND;
+    };
+    std::ranges::sort(files,{},&Snapshot::used);
+    for (const auto& file:files) {
+        if (action!=IndexAction::Clear && usage.bytes<=limit && time(now)<=file.used+lifetime &&
+            (action!=IndexAction::Clean || !invalid(file.path))) continue;
+        if (!DeleteFileW(file.path.c_str()) && GetLastError()!=ERROR_FILE_NOT_FOUND) {
+            ++usage.errors;
+            continue;
+        }
+        usage.bytes-=file.size;
+    }
+    return usage;
+}
+
 bool Catalog::skips(const Path& folder) const {
     return std::ranges::any_of(exclusions,[&](const Path& rule) {
         if (rule.is_absolute()) return under(folder,rule);
@@ -461,6 +533,9 @@ void FastSearch::run(bool rebuild) {
     }
     std::error_code error;
     std::filesystem::create_directories(cache,error);
+    static std::once_flag initialTrim;
+    if (cacheWriter && !error)
+        std::call_once(initialTrim,[&]{manageIndexes(cache,IndexAction::Trim);});
     vector<Catalog> catalogs;
     vector<std::unique_ptr<Watch>> watches(roots.size());
     ULONGLONG retryAt=0;
@@ -549,8 +624,10 @@ void FastSearch::run(bool rebuild) {
     };
     const auto persist=[&](size_t i) {
         const auto& index=catalogs[i];
-        if (cacheWriter && writable && !index.folders.empty() && !stopping)
+        if (cacheWriter && writable && !index.folders.empty() && !stopping) {
             writable=save(cacheFile(cache,index.root,exclusions),index);
+            if (writable) manageIndexes(cache,IndexAction::Trim);
+        }
         dirty[i]=false;
     };
     const auto build=[&](size_t i,bool force) {
@@ -584,7 +661,18 @@ void FastSearch::run(bool rebuild) {
         std::unique_ptr<void,decltype(close)> journal(directory==INVALID_HANDLE_VALUE?nullptr:directory,close);
         index.serial=serial;
         bool migrated=false;
-        if (!force && serial && load(cacheFile(cache,root,exclusions),index,bool(owner),migrated)) {
+        const auto snapshot=cacheFile(cache,root,exclusions);
+        if (!force && serial && load(snapshot,index,bool(owner),migrated)) {
+            if (cacheWriter) {
+                const auto handle=CreateFileW(snapshot.c_str(),FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+                if (handle!=INVALID_HANDLE_VALUE) {
+                    FILETIME accessed;
+                    GetSystemTimeAsFileTime(&accessed);
+                    SetFileTime(handle,nullptr,&accessed,nullptr);
+                    CloseHandle(handle);
+                }
+            }
             cached=true;
             stage=tr(Text::Checking);
             partial=index.count;

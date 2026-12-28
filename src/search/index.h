@@ -15,6 +15,15 @@ struct SearchRequest {
 struct Pane;
 void searchContent(HWND window,int side,Path root,SearchRequest request);
 
+enum class IndexAction { Measure, Trim, Clean, Clear };
+inline constexpr unsigned indexLimits[]{128,256,512,1024,2048};
+inline std::atomic_uint indexLimitMiB=512;
+struct IndexUsage {
+    Bytes bytes=0;
+    unsigned errors=0;
+};
+IndexUsage manageIndexes(const Path& cache,IndexAction action);
+
 struct FastSearch : std::enable_shared_from_this<FastSearch> {
     struct Client {
         const Pane* pane;
@@ -84,18 +93,24 @@ struct Catalog {
 struct IndexMatches {
     struct Group {
         const FolderIndex* folder;
-        size_t end;
+        size_t first;
+    };
+    struct Hit {
+        uint32_t group,offset;
     };
     vector<Group> groups;
     vector<uint32_t> positions;
-    Batch page(const SearchRequest& request,const std::atomic_bool& stopping) const;
+    vector<Hit> ranked;
+    std::unordered_set<wstring> otherTypes;
+    bool limited=false;
+    bool descending=false;
+    Batch page(const SearchRequest& request,const std::atomic_bool& stopping);
 };
 
 struct NarrowSearch {
     wstring text;
     unsigned hidden{};
-    vector<IndexMatches::Group> groups;
-    vector<uint32_t> positions;
+    std::shared_ptr<IndexMatches> matches;
 };
 
 using Pulse = std::function<bool(size_t)>;

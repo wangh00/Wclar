@@ -846,9 +846,12 @@ Job planSync(const Analysis& report,const vector<size_t>& rows,bool toRight,bool
         job.sources.push_back(source);
         plan.items.push_back({size,toRight?row.second:row.size,toRight?row.modified:row.otherModified,
                               toRight?row.otherModified:row.modified,row.directory(),changed});
-        if (changed && report.remoteRevision) {
+        auto& item=plan.items.back();
+        item.sourceFile=toRight?row.leftFile:row.rightFile;
+        item.targetFile=toRight?row.rightFile:row.leftFile;
+        if (report.remoteRevision) {
             const auto tag=report.remoteTags.find(isRemote(row.path)?row.path:row.other);
-            if (tag!=report.remoteTags.end()) plan.items.back().remoteTag=tag->second;
+            if (tag!=report.remoteTags.end()) item.remoteTag=tag->second;
         }
         plan.bytes+=size;
         if (changed) ++plan.replacements;

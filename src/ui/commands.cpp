@@ -554,9 +554,13 @@ void Window::chooseMenu(Command source,int result,POINT point) {
             return;
         }
         if (result==1) {
-            ListView_DeleteAllItems(log);
             history.clear();
+            taskTotals={};
+            failuresOnly=false;
+            return displayTasks();
         }
+        if (result==speedBase-2) return command(FilterFailures);
+        if (result==speedBase-3) return command(RetryFailed);
         if (result==2) command(CancelPending);
         if (result>=3 && jobs.size()>1) {
             const bool running=result>=runningBase;
@@ -565,14 +569,7 @@ void Window::chooseMenu(Command source,int result,POINT point) {
                 return job.number==unsigned(result/3);
             });
             if (it==jobs.end() || running!=it->started) return;
-            if (it->started) {
-                auto& task=*it->progress;
-                if (result%3==2) task.cancelled=true;
-                task.paused=!task.cancelled && !task.paused;
-                task.paused.notify_all();
-                InvalidateRect(hwnd,nullptr,FALSE);
-                return;
-            }
+            if (it->started) return command(result%3==2?CancelJob:PauseJob,int(it->number));
             if (result%3==0) std::rotate(jobs.begin()+1,it,it+1);
             if (result%3==1) std::rotate(it,it+1,jobs.end());
             if (result%3==2) jobs.erase(it);
@@ -707,7 +704,11 @@ void Window::command(Command action,int index) {
         return;
     }
     if (action==NetworkPlaces) return networkPlaces();
-    if (action==RetryTask) return retryTask();
+    if (action==RetryTask || action==RetryFailed) return retryTask(action==RetryFailed);
+    if (action==FilterFailures) {
+        failuresOnly=!failuresOnly;
+        return displayTasks();
+    }
     if (action==QueueMenu) {
         Popup menu;
         auto& speed=menu.group(tr(Text::RateLimit),L"\uE945");
@@ -739,6 +740,9 @@ void Window::command(Command action,int index) {
             menu.divider();
             menu.add(2,tr(Text::CancelQueue),L"");
         }
+        menu.add(speedBase-2,tr(Text::OnlyFailures),L"\uE71C",L"",failuresOnly);
+        if (!transfer && std::ranges::any_of(history,[](const Result& row){return bool(row.retry);}))
+            menu.add(speedBase-3,tr(Text::RetryBatch),L"\uE72C");
         menu.add(1,tr(Text::ClearTasks),L"");
         menu.rows.back().disabled=history.empty();
         POINT point;
@@ -1165,21 +1169,25 @@ void Window::command(Command action,int index) {
         layout();
         return;
     case PauseJob:
-    case CancelJob:
-        if (!transfer) return;
-        if (action==PauseJob && !jobs.front().started) return;
-        if (action==PauseJob && jobs.front().action!=Copy && jobs.front().action!=Cut &&
-            jobs.front().action!=PermanentDelete && jobs.front().action!=Recycle) return;
-        if (action==CancelJob) transfer->cancelled=true;
-        transfer->paused=!transfer->cancelled && !transfer->paused;
-        transfer->paused.notify_all();
-        if (!jobs.front().started) runNext();
-        sampleTime=GetTickCount64();
-        transferProgress();
-        sampledBytes=transfer->bytes;
-        rate=0;
+    case CancelJob: {
+        const auto job=index?std::ranges::find(jobs,unsigned(index),&Job::number):jobs.begin();
+        if (job==jobs.end()) return;
+        if (action==PauseJob && (!job->started || (job->action!=Copy && job->action!=Cut &&
+            job->action!=PermanentDelete && job->action!=Recycle))) return;
+        auto& task=*job->progress;
+        if (action==CancelJob) task.cancelled=true;
+        task.paused=!task.cancelled && !task.paused;
+        task.paused.notify_all();
+        if (job==jobs.begin()) {
+            sampleTime=GetTickCount64();
+            transferProgress();
+            sampledBytes=task.bytes;
+            rate=0;
+        }
+        if (!job->started) runNext();
         InvalidateRect(hwnd,nullptr,FALSE);
         return;
+    }
     case CancelPending:
         if (!jobs.empty()) jobs.erase(std::remove_if(jobs.begin()+1,jobs.end(),[](const Job& job){return !job.started;}),jobs.end());
         break;

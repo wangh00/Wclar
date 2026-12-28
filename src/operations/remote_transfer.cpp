@@ -80,12 +80,13 @@ struct RemoteCopy {
         const auto size=upload?info.size():item->size;
         const bool replace=expected && expected->replace;
         if (expected) {
+            if (!folder && !upload && expected->remoteTag!=item->etag) throw RemoteError{tr(Text::SyncChanged)};
             const auto modified=upload?info.data.ftLastWriteTime:item->modified;
             if (folder!=expected->directory || (!folder && (size!=expected->size ||
                 CompareFileTime(&modified,&expected->modified)))) throw RemoteError{tr(Text::SyncChanged)};
             if (replace) {
                 if (!exists || (upload?item->directory():info.directory())) throw RemoteError{tr(Text::SyncChanged)};
-                if (expected->remoteTag!=item->etag) throw RemoteError{tr(Text::SyncChanged)};
+                if (upload && expected->remoteTag!=item->etag) throw RemoteError{tr(Text::SyncChanged)};
                 const auto previous=upload?item->modified:info.data.ftLastWriteTime;
                 if (expected->oldSize!=(upload?item->size:info.size()) ||
                     CompareFileTime(&previous,&expected->oldModified)) throw RemoteError{tr(Text::SyncChanged)};
@@ -113,6 +114,13 @@ struct RemoteCopy {
                                          FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
             if (input==INVALID_HANDLE_VALUE) throw RemoteError{errorText(GetLastError())};
             FileHandle handle(input,CloseHandle);
+            if (upload && expected) {
+                BY_HANDLE_FILE_INFORMATION opened{};
+                if (!GetFileInformationByHandle(input,&opened) ||
+                    opened.dwVolumeSerialNumber!=expected->sourceFile.volume ||
+                    ((Bytes(opened.nFileIndexHigh)<<32)|opened.nFileIndexLow)!=expected->sourceFile.id)
+                    throw RemoteError{tr(Text::SyncChanged)};
+            }
             if (exists && !replace) {
                 if (!client.matches(remote,input,size)) throw RemoteError{tr(Text::NameTaken)+target.native()};
                 transfer.bytes+=size;
@@ -142,7 +150,9 @@ struct RemoteCopy {
         if (!transfer.proceed()) throw RemoteError{tr(Text::Cancelled)};
         if (replace) {
             const LocalInfo current(local);
-            if (!current.exists || current.size()!=info.size() ||
+            FileIdentity actual;
+            if (!identity(local,actual.volume,actual.id) || actual!=expected->targetFile ||
+                !current.exists || current.size()!=info.size() ||
                 CompareFileTime(&info.data.ftLastWriteTime,&current.data.ftLastWriteTime)) throw RemoteError{tr(Text::SyncChanged)};
         }
         if (!MoveFileExW(pending.c_str(),local.c_str(),replace?MOVEFILE_REPLACE_EXISTING:0))

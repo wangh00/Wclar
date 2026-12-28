@@ -1267,7 +1267,7 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
     }
     const bool paper=wallpaper && backdropLayout.right && transparency[2];
     const bool files=list==panes[0].list || list==panes[1].list;
-    const bool names=files || (list==results && (tool==Tool::Tags || (tool==Tool::Space && fileRanking())));
+    const bool names=files || list==log || (list==results && (tool==Tool::Tags || (tool==Tool::Space && fileRanking())));
     const bool tracking=paint.hdr.hwndFrom==hoverList && hoverRow>=0;
     const COLORREF hoverShade=night?RGB(46,49,55):RGB(229,233,238);
     const COLORREF selectedHover=night?RGB(80,84,93):RGB(197,202,208);
@@ -1323,6 +1323,15 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
         for (int col=0;col<columnCount;++col) {
             RECT cell{cells[col].left,paint.rc.top,cells[col].right,paint.rc.bottom};
             if (cell.left==cell.right || !RectVisible(dc,&cell)) continue;
+            if (list==log) {
+                const auto& row=history[taskRows[index]];
+                cell.left+=px(9);
+                cell.right-=px(8);
+                if (!col) label(dc,cell,row.message(),font,row.outcome()==Result::Failure?
+                    (night?RGB(255,148,139):RGB(185,45,32)):ink);
+                if (col) label(dc,cell,col==1?row.source.native():row.actual.native(),font,muted,DT_PATH_ELLIPSIS);
+                continue;
+            }
             info.item.mask=col?LVIF_TEXT:LVIF_TEXT|LVIF_IMAGE;
             info.item.iSubItem=col;
             text[0]=0;
@@ -1330,7 +1339,7 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
             cell.right-=px(8);
             if (col) {
                 cell.left+=px(9);
-                label(dc,cell,text,font,muted);
+                label(dc,cell,text,font,muted,files && col==4?DT_PATH_ELLIPSIS:DT_LEFT);
                 continue;
             }
             RECT icon;

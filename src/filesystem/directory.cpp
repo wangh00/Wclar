@@ -220,6 +220,54 @@ void readDirectory(HWND window, int side, std::shared_ptr<Scan> scan, Path root,
     };
     SearchPage page{final,*scan,column,descending};
     const auto capacity=scan->resultLimit+scan->lookahead;
+    const auto accept=[&](Entry& entry) {
+        if (recursive && !page.accepts(entry)) {
+            if (!query.content.empty()) {
+                std::lock_guard guard(scan->lock);
+                scan->excerpts.erase(entry.path());
+            }
+            return true;
+        }
+        if (recursive && rows.size()+batch.items.size()==capacity) {
+            if (!batch.items.empty() && !flush()) return false;
+            page.consider(entry);
+            return true;
+        }
+        batch.items.push_back(std::move(entry));
+        return batch.items.size()!=limit || flush();
+    };
+    const bool parallel=!query.content.empty() && !scan->network &&
+        GetDriveTypeW(root.root_path().c_str())==DRIVE_FIXED && lowSeekCost(root.root_path());
+    struct Candidate {
+        Entry entry;
+        unsigned skipped=0;
+        bool hit=false;
+    };
+    vector<Candidate> candidates;
+    const auto searchBatch=[&] {
+        std::atomic_size_t next=0;
+        const auto read=[&] {
+            while (!scan->stopSearch) {
+                const auto index=next.fetch_add(1);
+                if (index>=candidates.size()) return;
+                auto& file=candidates[index];
+                file.hit=containsText(file.entry,query.content,*scan,file.skipped);
+            }
+        };
+        {
+            std::jthread workers[2];
+            if (candidates.size()>=8)
+                for (auto& worker:workers) worker=std::jthread(read);
+            read();
+        }
+        // Pagination and column metadata stay on the enumerating thread in directory order.
+        for (auto& file:candidates) {
+            skipped+=file.skipped;
+            if (file.hit && !accept(file.entry)) return false;
+        }
+        candidates.clear();
+        return true;
+    };
     while (!directories.empty() && !scan->stopSearch) {
         const auto folder = std::make_shared<const Path>(std::move(directories.back()));
         directories.pop_back();
@@ -280,6 +328,7 @@ void readDirectory(HWND window, int side, std::shared_ptr<Scan> scan, Path root,
             if (visibilityOf(data.dwFileAttributes)&~hidden) continue;
             ++scanned;
             if (recursive && (scanned%2048==0 || (!query.content.empty() && GetTickCount64()>=nextProgress))) {
+                if (!candidates.empty() && !searchBatch()) return;
                 if (!flush()) return;
                 nextProgress=GetTickCount64()+200;
             }
@@ -299,22 +348,15 @@ void readDirectory(HWND window, int side, std::shared_ptr<Scan> scan, Path root,
                 if (!extensions.empty() && (entry.directory() || !extensions.contains(lower(entry.extension())))) continue;
                 if (entry.size < query.minimum || (query.maximum && entry.size > query.maximum)) continue;
                 if (ticks(entry.modified) < earliest) continue;
+                if (parallel) {
+                    if (entry.directory() || !entry.size) continue;
+                    candidates.push_back({std::move(entry)});
+                    if (candidates.size()==128 && !searchBatch()) return;
+                    continue;
+                }
                 if (!query.content.empty() && !containsText(entry,query.content,*scan,skipped)) continue;
-                if (!page.accepts(entry)) {
-                    if (!query.content.empty()) {
-                        std::lock_guard guard(scan->lock);
-                        scan->excerpts.erase(entry.path());
-                    }
-                    continue;
-                }
-                if (rows.size()+batch.items.size()==capacity) {
-                    if (!batch.items.empty() && !flush()) return;
-                    page.consider(entry);
-                    continue;
-                }
             }
-            batch.items.push_back(std::move(entry));
-            if (batch.items.size() == limit && !flush()) return;
+            if (!accept(entry)) return;
         } while (FindNextFileW(find, &data));
         const auto code = GetLastError();
         if (!scan->stopSearch && code != ERROR_NO_MORE_FILES) {
@@ -323,6 +365,7 @@ void readDirectory(HWND window, int side, std::shared_ptr<Scan> scan, Path root,
         }
     }
     const DWORD error = batch.error;
+    if (!candidates.empty() && !searchBatch()) return;
     if (!batch.items.empty() && !flush()) return;
     if (scan->network && !recursive && !scan->stopSearch)
         networkSnapshot(root,hidden,error,page.filterProperties?nullptr:&final);
@@ -483,6 +526,10 @@ struct RowLess {
     }
 };
 
+bool SearchPage::before(const Entry& a,const Entry& b) const {
+    return RowLess{column,descending,false,&batch.media}(&a,&b);
+}
+
 void SearchPage::noteType(std::wstring_view name) {
     if (name.size()<2 || batch.otherTypes.size()>=2048) return;
     auto& recent=recentTypes[(name.back()*7+name[name.size()-2])%recentTypes.size()];
@@ -519,7 +566,7 @@ void SearchPage::retain(Entry& entry,const Entry* original) {
     if (!batch.media.empty()) batch.relocateColumn(original,&saved,rest->media);
 }
 
-void SearchPage::consider(Entry& entry) {
+const Entry* SearchPage::consider(Entry& entry) {
     auto& heap=batch.order;
     const RowLess compare{column,descending,false,&batch.media};
     if (!batch.limited) {
@@ -547,7 +594,7 @@ void SearchPage::consider(Entry& entry) {
     if (!replace) {
         retain(entry,&entry);
         if (hasValues) batch.media.erase(&entry);
-        return;
+        return nullptr;
     }
     std::pop_heap(heap.begin(),heap.end(),compare);
     const auto displaced=heap.back();
@@ -565,6 +612,7 @@ void SearchPage::consider(Entry& entry) {
         batch.relocateColumn(&entry,&slot,batch.media);
     }
     std::push_heap(heap.begin(),heap.end(),compare);
+    return &slot;
 }
 
 void Batch::relocateColumn(const Entry* from,const Entry* to,MediaValues& destination) {
@@ -588,7 +636,7 @@ bool SearchPage::finish(bool mixFolders) {
         CoUninitialize();
         apartment=E_FAIL;
     }
-    return sortRows(batch.order,column,descending,scan.cancelled,mixFolders,&batch.media);
+    return sortRows(batch.order,column,descending,scan.cancelled,mixFolders,&batch.media,true);
 }
 
 void mergeChanges(vector<const Entry*>& rows,Batch& changes,int column,bool descending,bool mixed) {
@@ -600,14 +648,14 @@ void mergeChanges(vector<const Entry*>& rows,Batch& changes,int column,bool desc
     std::inplace_merge(rows.begin(),rows.begin()+split,rows.end(),compare);
 }
 
-bool sortRows(vector<const Entry*>& rows,int column,bool descending,HANDLE cancelled,bool mixFolders,const MediaValues* media) {
+bool sortRows(vector<const Entry*>& rows,int column,bool descending,HANDLE cancelled,bool mixFolders,
+              const MediaValues* media,bool parallel) {
     const RowLess compare{column,descending,mixFolders,media};
-    constexpr size_t chunk = 8192;
-    for (size_t begin = 0; begin < rows.size(); begin += chunk) {
-        if (WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return false;
+    constexpr size_t chunk=8192;
+    const auto sortBlock=[&](size_t begin) {
         const auto first=rows.begin()+begin;
         const auto last=rows.begin()+std::min(begin+chunk,rows.size());
-        if (std::is_sorted(first,last,compare)) continue;
+        if (std::is_sorted(first,last,compare)) return;
         if (!column && last-first>=512) {
             struct Key { const Entry* row; size_t offset; };
             vector<Key> keys;
@@ -633,10 +681,63 @@ bool sortRows(vector<const Entry*>& rows,int column,bool descending,HANDLE cance
                     return descending?value>0:value<0;
                 });
                 std::transform(keys.begin(),keys.end(),first,[](Key key){return key.row;});
-                if (std::is_sorted(first,last,compare)) continue;
+                if (std::is_sorted(first,last,compare)) return;
             }
         }
         std::sort(first,last,compare);
+    };
+    if (parallel && rows.size()>=2*chunk) {
+        const auto blocks=[&](const auto& process) {
+            std::atomic_size_t cursor=0;
+            runWorkers<8>((rows.size()+chunk-1)/chunk,[&] {
+                while (WaitForSingleObject(cancelled,0)==WAIT_TIMEOUT) {
+                    const auto begin=cursor.fetch_add(chunk,std::memory_order_relaxed);
+                    if (begin>=rows.size()) break;
+                    process(begin);
+                }
+            });
+            return WaitForSingleObject(cancelled,0)==WAIT_TIMEOUT;
+        };
+        if (!blocks(sortBlock)) return false;
+        vector<const Entry*> merged(rows.size());
+        for (size_t width=chunk;width<rows.size();width*=2) {
+            const auto mergeBlock=[&](size_t begin) {
+                const auto base=begin/(2*width)*(2*width);
+                const auto middle=std::min(base+width,rows.size());
+                const auto last=std::min(base+2*width,rows.size());
+                const auto end=std::min(begin+chunk,last);
+                if (middle==last || !compare(rows[middle],rows[middle-1])) {
+                    std::copy(rows.begin()+begin,rows.begin()+end,merged.begin()+begin);
+                    return;
+                }
+                // Split both sorted inputs at the same output rank. Equal keys take the left row first.
+                const auto split=[&](size_t rank) {
+                    const auto right=last-middle;
+                    size_t low=rank>right?rank-right:0;
+                    auto high=std::min(rank,middle-base);
+                    while (low<high) {
+                        const auto i=(low+high)/2;
+                        if (compare(rows[middle+rank-i-1],rows[base+i])) {
+                            high=i;
+                            continue;
+                        }
+                        low=i+1;
+                    }
+                    return low;
+                };
+                const auto from=split(begin-base),to=split(end-base);
+                std::merge(rows.begin()+base+from,rows.begin()+base+to,
+                           rows.begin()+middle+(begin-base-from),rows.begin()+middle+(end-base-to),
+                           merged.begin()+begin,compare);
+            };
+            if (!blocks(mergeBlock)) return false;
+            rows.swap(merged);
+        }
+        return true;
+    }
+    for (size_t begin=0;begin<rows.size();begin+=chunk) {
+        if (WaitForSingleObject(cancelled,0)==WAIT_OBJECT_0) return false;
+        sortBlock(begin);
     }
     for (size_t width = chunk; width < rows.size(); width *= 2) {
         for (size_t begin = 0; begin + width < rows.size(); begin += 2 * width) {

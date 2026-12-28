@@ -170,14 +170,17 @@ constexpr DWORD blockSize=128*1024;
 
 struct Reader {
     HANDLE file;
-    explicit Reader(const Path& path,Bytes size) :
+    Reader(const Path& path,Bytes size,FileIdentity& opened) :
         file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                          FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)) {
         if (file==INVALID_HANDLE_VALUE) return;
         BY_HANDLE_FILE_INFORMATION info{};
         if (GetFileInformationByHandle(file,&info) &&
             !(info.dwFileAttributes&(offline|FILE_ATTRIBUTE_REPARSE_POINT)) &&
-            ((Bytes(info.nFileSizeHigh)<<32)|info.nFileSizeLow)==size) return;
+            ((Bytes(info.nFileSizeHigh)<<32)|info.nFileSizeLow)==size) {
+            opened={info.dwVolumeSerialNumber,(Bytes(info.nFileIndexHigh)<<32)|info.nFileIndexLow};
+            return;
+        }
         CloseHandle(file);
         file=INVALID_HANDLE_VALUE;
     }
@@ -188,8 +191,9 @@ struct Reader {
     }
 };
 
-Difference compareFiles(const Path& a,const Path& b,Bytes size,Analysis& job,vector<BYTE>& buffers) {
-    Reader first(a,size),second(b,size);
+Difference compareFiles(ToolRow& row,Analysis& job,vector<BYTE>& buffers) {
+    auto size=row.size;
+    Reader first(row.path,size,row.leftFile),second(row.other,size,row.rightFile);
     if (first.file==INVALID_HANDLE_VALUE || second.file==INVALID_HANDLE_VALUE) return Difference::Unreadable;
     auto left=buffers.data(),right=left+blockSize;
     while (size>0) {
@@ -391,17 +395,26 @@ void compareTrees(Analysis& job,vector<BYTE>& buffers) {
             return;
         }
         if (remote && row.size==size) {
-            Reader local(remoteLeft?path:row.path,size);
+            Reader local(remoteLeft?path:row.path,size,remoteLeft?row.rightFile:row.leftFile);
             row.difference=Difference::Unreadable;
             if (local.file!=INVALID_HANDLE_VALUE)
                 row.difference=remote->matches(remoteLeft?row.path:path,local.file,size)?Difference::Equal:Difference::Content;
             return;
         }
-        row.difference=row.size!=size ? Difference::Content : compareFiles(row.path,path,size,job,buffers);
+        row.difference=row.size!=size ? Difference::Content : compareFiles(row,job,buffers);
     });
     if (job.cancelled || !job.issue.empty()) return;
     std::erase_if(job.rows,[](const auto& row) {return row.directory() && row.difference==Difference::Equal;});
-    for (const auto& row:job.rows) {
+    for (auto& row:job.rows) {
+        if (job.cancelled) return;
+        if (!row.directory() && (row.difference==Difference::Content || row.difference==Difference::Left ||
+                                 row.difference==Difference::Right)) {
+            const auto remember=[](const Path& path,FileIdentity& file) {
+                return path.empty() || isRemote(path) || file.id || identity(path,file.volume,file.id);
+            };
+            if (!remember(row.path,row.leftFile) || !remember(row.other,row.rightFile))
+                row.difference=Difference::Unreadable;
+        }
         if (row.difference!=Difference::Equal) ++job.differences;
         if (row.difference==Difference::Unreadable) ++job.skipped;
     }

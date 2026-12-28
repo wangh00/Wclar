@@ -7,6 +7,12 @@ enum class Difference { Equal, Left, Right, Content, Type, Unreadable };
 
 enum class SizeState { Pending, Counting, Complete, Partial };
 
+struct FileIdentity {
+    DWORD volume=0;
+    Bytes id=0;
+    bool operator==(const FileIdentity&) const = default;
+};
+
 struct ToolRow {
     Path path, other;
     Bytes size=0, second=0;
@@ -16,6 +22,7 @@ struct ToolRow {
     SizeState state=SizeState::Complete;
     unsigned links=0;
     FILETIME modified{},otherModified{};
+    FileIdentity leftFile,rightFile;
 
     bool directory() const { return (attributes&FILE_ATTRIBUTE_DIRECTORY)!=0; }
 };

@@ -17,6 +17,10 @@ The portable executable embeds the license. To create an optional local ZIP, run
 
 Edit the matching keys in [resources/locales](../resources/locales). CMake checks all three JSON catalogs and generates the text identifiers and UTF-16 string table in the build directory. Rebuild the executable to include changes.
 
+## Regression tests
+
+Run `.\scripts\build.cmd --test` to build and run the file operation and search regressions before staging Wclar. Tests use a separate temporary directory and the same compiled application objects. CI runs this command. Only `Wclar.exe` is installed in `dist`.
+
 ## Smoke check
 
 Run the same x64 executable on Windows 10 version 1607 (14393), Enterprise LTSC 2019 (17763) and Enterprise LTSC 2021 (19044). Build with a current SDK and keep the C++ target at `NTDDI_WIN10_RS1`. Link Windows Runtime JSON through `runtimeobject.lib` so desktop APIs keep their desktop imports.

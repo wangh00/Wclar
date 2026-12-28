@@ -410,6 +410,8 @@ void Window::loadSettings(bool refreshSettings) {
         presets(L"compareRules",compareRules,4);
         notifyTransfers=config.GetNamedBoolean(L"notifyTransfers",false);
         startSpace=config.GetNamedString(L"startupSpace",L"").c_str();
+        const auto limit=config.GetNamedNumber(L"indexLimitMiB",512);
+        if (std::ranges::find(indexLimits,limit)!=std::end(indexLimits)) indexLimitMiB=unsigned(limit);
         const auto previousExclusions=indexExclusions;
         indexExclusions=config.GetNamedString(L"indexExclusions",L"").c_str();
         newTabPath=config.GetNamedString(L"newTabPath",L"").c_str();
@@ -473,9 +475,11 @@ void Window::applyViews(const std::map<Path,FolderView,PathOrder>& previous) {
 void Window::saveView(Pane* changed) {
     const auto& current=changed?changed->current():tab();
     if (current.searching()) return;
+    const auto saved=views.find(current.path);
+    if (saved!=views.end() && saved->second==current) return;
     views[current.path]=current;
     pendingViews[current.path]=current;
-    if (!SetTimer(hwnd,73,300,nullptr)) flushViews();
+    if (!SetTimer(hwnd,73,600,nullptr)) flushViews();
 }
 
 void Window::flushViews() {
@@ -486,9 +490,13 @@ void Window::saveSettings(std::wstring_view key,const wstring& name,const std::f
     KillTimer(hwnd,73);
     if (!configError.empty()) return;
     const auto file=data/L"settings.json";
+    winrt::handle mutex(CreateMutexW(nullptr,FALSE,L"Local\\Wclar.Settings"));
+    const auto wait=WaitForSingleObject(mutex.get(),key==L"viewsIdle"?0:2000);
+    if (wait==WAIT_TIMEOUT && key==L"viewsIdle") {
+        SetTimer(hwnd,73,300,nullptr);
+        return;
+    }
     const auto write=[&] {
-        winrt::handle mutex(CreateMutexW(nullptr,FALSE,L"Local\\Wclar.Settings"));
-        const auto wait=WaitForSingleObject(mutex.get(),2000);
         if (wait!=WAIT_OBJECT_0 && wait!=WAIT_ABANDONED) return false;
         const auto unlock=[](HANDLE handle){ReleaseMutex(handle);};
         const std::unique_ptr<void,decltype(unlock)> owner(mutex.get(),unlock);
@@ -514,9 +522,12 @@ void Window::saveSettings(std::wstring_view key,const wstring& name,const std::f
             flag(L"extensions",extensions);
             flag(L"compact",compact);
             flag(L"checkItems",checkItems);
-            flag(L"reopenWindows",reopenWindows);
+            if (fresh || key==L"reopenWindows" || key==L"startupSpace") {
+                config.SetNamedValue(L"reopenWindows",JsonValue::CreateBooleanValue(reopenWindows));
+                config.SetNamedValue(L"startupSpace",JsonValue::CreateStringValue(startSpace));
+            }
             flag(L"notifyTransfers",notifyTransfers);
-            if (key==L"startupSpace") config.SetNamedValue(key,JsonValue::CreateStringValue(startSpace));
+            if (key==L"indexLimitMiB") config.SetNamedValue(key,JsonValue::CreateNumberValue(indexLimitMiB.load()));
             if (key==L"indexExclusions") config.SetNamedValue(key,JsonValue::CreateStringValue(indexExclusions));
             if (key==L"newTabPath") config.SetNamedValue(key,JsonValue::CreateStringValue(newTabPath.c_str()));
             if (key==L"renameRules" || key==L"compareRules") {
@@ -666,8 +677,8 @@ void Window::saveSettings(std::wstring_view key,const wstring& name,const std::f
         pendingViews.clear();
     }
     notifySettings(hwnd);
-    if (key==L"reopenWindows" && !reopenWindows) DeleteFileW((data/L"windows.json").c_str());
-    if (key==L"views") return;
+    if ((key==L"reopenWindows" || key==L"startupSpace") && !reopenWindows) DeleteFileW((data/L"windows.json").c_str());
+    if (key==L"views" || key==L"viewsIdle") return;
     if (key==L"pins" || key==L"pinPaths") {
         hits.clear();
         if (key==L"pins") scheduleTags();

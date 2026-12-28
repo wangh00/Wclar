@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.0.7
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.7/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Get results sooner in large searches.** Wclar shows an initial set of matches while it sorts the first page. It splits large searches across CPU cores and reuses sorted results as you refine a name or load more rows.
+- **Spend less time waiting for the index.** Saved indexes load faster. When sorting by name on NTFS, Wclar can wait until a file reaches the requested page before reading its size and dates. Text searches read multiple files in parallel on local SSDs.
+- **Manage the index cache.** Open Settings → Search to check disk usage, set a limit from 128 MiB to 2 GiB, or remove old and invalid indexes.
+- **Track each transfer separately.** Each running task has its own progress and controls. Filter the list to failures and retry failed transfers together. Large batches keep all failures from the current queue.
+- **Avoid overwriting a replacement file.** Before syncing, Wclar checks whether a local file has been replaced since comparison, even if its size and timestamp are unchanged.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **大范围搜索更快看到结果**。命中大量文件时，先显示一批结果，再完成首页排序。大索引可利用多个 CPU 核心并行匹配和排序，继续输入文件名或加载更多时可复用已排好的结果。
+- **缩短索引加载时间**。更快读取已有索引。使用 NTFS 主文件表索引按名称排序时，可等文件进入所需页面后再读取大小和日期。在本地固态硬盘上搜索文本时，可并行读取多个文件。
+- **管理索引缓存**。在「设置 → 搜索」中查看缓存占用，将容量上限设为 128 MiB 至 2 GiB，或清理过期和失效的索引。
+- **分别管理并行传输**。每个运行中的任务都有独立进度和控制按钮。可只看失败项，一次重试所有失败的传输。大批量操作也会保留当前队列的全部失败记录。
+- **避免同步时误覆盖同名文件**。同步前再次核对本地文件身份。即使大小和修改时间相同，也能识别目录比较后被替换的文件。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.0.6
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.6/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
