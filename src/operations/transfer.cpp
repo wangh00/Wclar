@@ -42,7 +42,6 @@ void Transfer::showFile(LPCWSTR path) {
 }
 
 class Progress final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileOperationProgressSink> {
-    HWND hwnd;
     Transfer& transfer;
     Result& result;
     bool permanent;
@@ -50,8 +49,8 @@ class Progress final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileO
     bool observer;
     ULONGLONG lastName=0;
 public:
-    Progress(HWND window, Transfer& task, Result& row,bool erase,bool observe=false)
-        : hwnd(window),transfer(task),result(row),permanent(erase),observer(observe) {}
+    Progress(Transfer& task, Result& row,bool erase,bool observe=false)
+        : transfer(task),result(row),permanent(erase),observer(observe) {}
 
     HRESULT record(HRESULT code, IShellItem* output) {
         if (observer || reported) return S_OK;
@@ -75,8 +74,7 @@ public:
                 CoTaskMemFree(path);
             }
         }
-        const auto count=++transfer.done;
-        if (count==1 || count%16==0) PostMessageW(hwnd,TransferProgress,0,0);
+        ++transfer.done;
         return S_OK;
     }
     IFACEMETHODIMP PreDeleteItem(DWORD flags, IShellItem*) override {
@@ -144,11 +142,15 @@ static Bytes contentStamp(const Path& parent,std::wstring_view name,const FileDa
 
 static bool captureCreated(const Path& path,Change& change,Transfer* task=nullptr) {
     BY_HANDLE_FILE_INFORMATION attributes;
-    if (!identity(path,change.volume,change.id,&attributes)) return false;
+    if (!identity(path,change.volume,change.id,&attributes,&change.changed)) return false;
     change.directory=(attributes.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
     change.before=path;
     change.written=attributes.ftLastWriteTime;
-    if (!change.directory || !task) return true;
+    if (!change.directory) {
+        change.contents=(Bytes(attributes.nFileSizeHigh)<<32)|attributes.nFileSizeLow;
+        return true;
+    }
+    if (!task) return true;
     if (attributes.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) return false;
     // Newly created directories start empty. Copies and restores need a snapshot of nested changes.
     vector<Path> pending{path};
@@ -214,7 +216,8 @@ static HRESULT perform(HWND hwnd,const Job& job,Transfer& transfer,bool duplicat
             Change now;
             if (!captureCreated(row.source,now,&transfer) || now.volume!=expected.volume || now.id!=expected.id ||
                 now.directory!=expected.directory || now.contents!=expected.contents ||
-                (!now.directory && CompareFileTime(&now.written,&expected.written)!=0)) {
+                (!now.directory && (now.changed!=expected.changed ||
+                                    CompareFileTime(&now.written,&expected.written)!=0))) {
                 if (transfer.cancelled) return COPYENGINE_E_USER_CANCELLED;
                 row.state=Text::SourceChanged;
                 if (expected.directory) row.detail=tr(Text::FolderChangedSkip);
@@ -239,7 +242,7 @@ static HRESULT perform(HWND hwnd,const Job& job,Transfer& transfer,bool duplicat
             row.detail=errorText(hr);
             continue;
         }
-        auto sink=Make<Progress>(hwnd,transfer,row,job.action==PermanentDelete);
+        auto sink=Make<Progress>(transfer,row,job.action==PermanentDelete);
         if (job.action==Restore) hr=operation->MoveItem(source.Get(),target.Get(),row.source.filename().c_str(),sink.Get());
         if (deleting) hr=operation->DeleteItem(source.Get(),sink.Get());
         if (job.action==Copy) hr=operation->CopyItem(source.Get(),target.Get(),nullptr,sink.Get());
@@ -251,7 +254,7 @@ static HRESULT perform(HWND hwnd,const Job& job,Transfer& transfer,bool duplicat
     }
     DWORD cookie=0;
     if (job.action==Copy || job.action==Cut) {
-        auto observer=Make<Progress>(hwnd,transfer,transfer.results.front(),false,true);
+        auto observer=Make<Progress>(transfer,transfer.results.front(),false,true);
         operation->Advise(observer.Get(),&cookie);
     }
     hr=operation->PerformOperations();
@@ -731,6 +734,13 @@ static DWORD syncItem(const Job& job,size_t index,Transfer& transfer,Result& row
 }
 
 void Job::paths(const std::function<void(const Path&,bool)>& visit) const {
+    if (localRename()) {
+        for (const auto& change:expected) {
+            visit(change.before,true);
+            visit(change.after,true);
+        }
+        return;
+    }
     if (sync) {
         visit(sync->root,false);
         return visit(target,true);
@@ -973,6 +983,20 @@ void runTransfer(HWND hwnd,Job job,std::shared_ptr<Transfer> transfer) {
         return;
     }
 
+    if (job.localRename()) {
+        const auto error=runNames(job,*transfer);
+        const auto status=error.empty()?Text::Completed:transfer->cancelled?Text::Cancelled:Text::Failed;
+        for (size_t i=0;i<job.sources.size();++i) {
+            auto& row=transfer->results.emplace_back(status,job.sources[i]);
+            const auto& change=job.expected[i];
+            if (error.empty()) row.actual=job.playback==Undo?change.before:change.after;
+        }
+        if (status==Text::Failed) transfer->results.front().detail=error;
+        transfer->done=job.sources.size();
+        std::lock_guard guard(transfer->lock);
+        PostMessageW(hwnd,TransferReady,job.number,0);
+        return;
+    }
     if (remote) {
         remoteTransfer(job,*transfer);
         std::lock_guard guard(transfer->lock);
@@ -1275,7 +1299,7 @@ void Window::replay(Command direction) {
         edit.blocked=false;
         edit.gap=false;
     }
-    if (renameOrMove) {
+    if (renameOrMove && edit.changes.size()==1) {
         if (!applyNames(hwnd,edit.changes,direction==Undo)) {
             if (revision==editRevision) edit.blocked=true;
             return;
@@ -1293,7 +1317,7 @@ void Window::replay(Command direction) {
     job.playback=direction;
     bool folder=false;
     for (const auto& change:edit.changes) {
-        job.sources.push_back(change.before);
+        job.sources.push_back(renameOrMove && direction==Undo?change.after:change.before);
         if (edit.action==Recycle && change.directory) folder=true;
     }
     if (folder || (direction==Redo && edit.action==Recycle)) {
@@ -1444,7 +1468,7 @@ void Window::queue(Job job) {
             }
         }
     }
-    if (!job.playback && conflicts(job,this)) return showError(hwnd,tr(Text::PathBusy));
+    if (!job.playback && conflicts(job,job.localRename()?nullptr:this)) return showError(hwnd,tr(Text::PathBusy));
     if (jobs.empty()) {
         taskTotals={};
         folderSizes.transfer(true);
@@ -1467,7 +1491,7 @@ void Window::runNext() {
         rate=0;
         revealTransfer=!tasks;
         if (first.action==Copy || first.action==Cut || first.action==CompressZip || first.action==Extract ||
-            first.action==PermanentDelete || first.action==Recycle) {
+            first.action==PermanentDelete || first.action==Recycle || first.localRename()) {
             if (!taskbar && SUCCEEDED(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&taskbar))) &&
                 FAILED(taskbar->HrInit())) taskbar.Reset();
             transferProgress();

@@ -258,7 +258,8 @@ struct Expression {
             return;
         }
         if (!op.empty() && op!=L"=") error=tr(Text::SizeOperator);
-        minimum=maximum=amount;
+        minimum=std::max(minimum,amount);
+        maximum=std::min(maximum,amount);
     }
 
     void parse(wstring token) {
@@ -327,9 +328,14 @@ struct Expression {
         if (token.starts_with(L"size:")) {
             const auto split=token.find(L"..",5);
             if (split==wstring::npos) return sizeFilter(token.substr(5));
+            const auto low=minimum,high=maximum;
+            minimum=0;
+            maximum=ULLONG_MAX;
             sizeFilter(L">="+token.substr(5,split-5));
             sizeFilter(L"<="+token.substr(split+2));
             if (minimum>maximum) error=tr(Text::SizeInvalid);
+            minimum=std::max(minimum,low);
+            maximum=std::min(maximum,high);
             return;
         }
         if (token.starts_with(L"dm:")) {
@@ -830,6 +836,11 @@ void searchContent(HWND window,int side,Path root,SearchRequest request) {
             scan.send(window,side,std::move(invalid));
             return;
         }
+        if (query.minimum>query.maximum) {
+            invalid.hint=tr(Text::NoMatch);
+            scan.send(window,side,std::move(invalid));
+            return;
+        }
         const auto& table=characters();
         scan.contentFilter=[&](const Entry& entry) {
             if (entry.directory() || query.folders || entry.size<query.minimum || entry.size>query.maximum) return false;
@@ -983,6 +994,11 @@ Batch findNames(const vector<Catalog>& indexes,const SearchRequest& request,cons
         const Expression query(request.text);
         if (!query.error.empty()) {
             result.hint=query.error;
+            return result;
+        }
+        if (query.minimum>query.maximum) {
+            result.hint=tr(Text::NoMatch);
+            result.status=searchTime(started);
             return result;
         }
         auto& scan=*request.scan;

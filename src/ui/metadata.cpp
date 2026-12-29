@@ -203,6 +203,7 @@ struct FileMetadata {
     std::array<Bytes,columnCount-9> numbers{};
     MediaInfo info;
     std::atomic_bool ready=false;
+    int rows[2]{-1,-1};
 
     void read(bool media=true,bool creation=true) {
         WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -425,7 +426,19 @@ void Window::invalidateProperties(const ChangedPaths& paths) {
     for (const auto& path:paths) properties->cache.erase(path);
 }
 
-wstring Window::metadataCell(Pane& p,const Entry& item,int column) {
+void Window::refreshMetadata() {
+    if (!properties) return;
+    for (const auto& [path,value]:properties->cache) {
+        if (!value->ready) continue;
+        for (int side=0;side<2;++side) {
+            const int row=std::exchange(value->rows[side],-1);
+            if (row>=0) refreshReadyRow(side,row,path,false);
+        }
+    }
+}
+
+wstring Window::metadataCell(Pane& p,int row,int column) {
+    const auto& item=*p.visible[row];
     if (column==5 && (item.created.dwHighDateTime || item.created.dwLowDateTime)) return formatTime(item.created);
     if (column>=9 && column==p.current().sort) {
         if (p.loading) return {};
@@ -449,14 +462,18 @@ wstring Window::metadataCell(Pane& p,const Entry& item,int column) {
     const bool reuse=it!=cache.end() && item.attributes==it->second->attributes &&
                      !CompareFileTime(&item.modified,&it->second->modified);
     if (reuse && (!media || it->second->mediaRequested) && !(requested&~it->second->requested)) {
-        const auto& value=*it->second;
-        if (!value.ready) return {};
+        auto& value=*it->second;
+        if (!value.ready) {
+            value.rows[&p-panes]=row;
+            return {};
+        }
         if (column==5) return value.created;
         if (column>=9) return value.fields[column-9];
         return column==7?value.info.dimensionsText():value.info.durationText();
     }
     auto value=std::make_shared<FileMetadata>();
     value->path=path;
+    value->rows[&p-panes]=row;
     value->attributes=item.attributes;
     value->mediaRequested=media || (reuse && it->second->mediaRequested);
     value->requested=requested|(reuse?it->second->requested:0);

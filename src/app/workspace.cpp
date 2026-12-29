@@ -598,6 +598,8 @@ void Window::loadSettings(bool refreshSettings) {
             if (option.key && !shortcuts.insert(option.key).second) option.key=0;
         }
         if (!refreshSettings) return;
+        const auto dialog=GetLastActivePopup(hwnd);
+        if (GetDlgItem(dialog,ID_RULES)) preset(dialog,0,GetDlgItem(dialog,ID_CASE)!=nullptr);
         if (rulesChanged && tool==Tool::Browse)
             for (int side=0;side<=int(dual);++side) if (panes[side].current().fast) refresh(side);
         if (oldTheme!=theme) applyTheme(theme);
@@ -907,6 +909,7 @@ bool Window::restoreSession() {
 }
 
 void Window::applyWorkspace(Workspace space) {
+    resetTabInteraction();
     paired=false;
     dual=space.dual;
     active=dual?space.active:0;
@@ -979,7 +982,9 @@ void Window::preset(HWND dialog,int action,bool rename) {
     if (action==ID_RULES) {
         EnableWindow(GetDlgItem(dialog,ID_RULE_DELETE),selection>0);
         if (selection<=0) return;
-        const auto& rule=rules.at(title);
+        const auto found=rules.find(title);
+        if (found==rules.end()) return preset(dialog,0,rename);
+        const auto& rule=found->second;
         for (int i=first;i<last;++i) {
             const auto& value=rule[i-first];
             const auto id=fields[i];
@@ -1000,9 +1005,9 @@ void Window::preset(HWND dialog,int action,bool rename) {
         rules.erase(title);
         saveSettings(key,title);
     }
-    wstring saved;
+    wstring saved=selection>0?title:L"";
     if (action==ID_RULE_SAVE) {
-        saved=prompt(dialog,tr(Text::RuleName),selection>0?title:L"");
+        saved=prompt(dialog,tr(Text::RuleName),saved);
         if (saved.empty()) return;
         if (rules.contains(saved) && MessageBoxW(dialog,tr(Text::RuleReplace),saved.c_str(),MB_YESNO)!=IDYES) return;
         auto& rule=rules[saved];
@@ -1037,7 +1042,7 @@ void Window::workspace(Command action,int index) {
     if (action==RemoveSearch) {
         const auto name=searches[index].first;
         if (MessageBoxW(hwnd,tr(Text::RemoveSearchPrompt),name.c_str(),MB_YESNO|MB_DEFBUTTON2)!=IDYES) return;
-        searches.erase(searches.begin()+index);
+        if (!std::erase_if(searches,[&](const auto& item){return item.first==name;})) return;
         return saveSettings(L"searches",name);
     }
     if (action==SaveSearch) {
@@ -1047,13 +1052,15 @@ void Window::workspace(Command action,int index) {
         const auto& title=current.fast?current.expression:hint;
         const auto name=prompt(hwnd,tr(Text::SaveSearch),title.empty()?current.path.filename().native():title);
         if (name.empty()) return;
-        const auto same=std::ranges::find_if(searches,[&](const auto& item){return item.first==name;});
-        if (same!=searches.end() && MessageBoxW(hwnd,tr(Text::UpdateSearch),name.c_str(),MB_YESNO)!=IDYES) return;
+        const auto named=[&](const auto& item){return item.first==name;};
+        if (std::ranges::any_of(searches,named) &&
+            MessageBoxW(hwnd,tr(Text::UpdateSearch),name.c_str(),MB_YESNO)!=IDYES) return;
         Tab saved(current.path);
         static_cast<Location&>(saved)=current;
         saved.selection.clear();
         saved.top.clear();
         saved.viewLoaded=true;
+        const auto same=std::ranges::find_if(searches,named);
         if (same!=searches.end()) same->second=std::move(saved);
         if (same==searches.end()) searches.emplace_back(name,std::move(saved));
         return saveSettings(L"searches",name);
@@ -1083,8 +1090,10 @@ void Window::workspace(Command action,int index) {
         auto space=captureSpace();
         space.name=prompt(hwnd,tr(Text::SaveWorkspace),tab().path.filename().wstring());
         if (space.name.empty()) return;
-        const auto same=std::find_if(spaces.begin(),spaces.end(),[&](auto& item){return item.name==space.name;});
-        if (same!=spaces.end() && MessageBoxW(hwnd,tr(Text::UpdateWorkspace),space.name.c_str(),MB_YESNO)!=IDYES) return;
+        const auto named=[&](const Workspace& item){return item.name==space.name;};
+        if (std::ranges::any_of(spaces,named) &&
+            MessageBoxW(hwnd,tr(Text::UpdateWorkspace),space.name.c_str(),MB_YESNO)!=IDYES) return;
+        const auto same=std::ranges::find_if(spaces,named);
         auto& target=same==spaces.end()?spaces.emplace_back():*same;
         target=std::move(space);
         saveSettings(L"workspaces",target.name);

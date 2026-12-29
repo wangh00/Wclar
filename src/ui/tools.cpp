@@ -81,7 +81,16 @@ void Window::hint(Command action) {
     case QueueMenu: tip=tr(Text::QueueMenu); break;
     case Pin: tip=tr(Text::PinTip); break;
     case History: tip=wstring(tr(Text::AddressHistory))+L"  Alt+↓"; break;
-    case PickRoot: tip=report->root.native(); break;
+    case SpaceView: tip=tr(hits[hover].index?Text::ViewList:Text::SpaceMap); break;
+    case SpaceDrives: tip=wstring(tr(Text::SpaceDrives))+L"  Alt+\u2193"; break;
+    case SpaceCrumb: {
+        const int levels=hits[hover].index;
+        auto path=report->root;
+        for (int i=0;i<levels;++i) path=path.parent_path();
+        tip=levels?path.native():wstring(tr(Text::SpacePath))+L"  Ctrl+L";
+        break;
+    }
+    case PickRoot: tip=tool==Tool::Space?tr(Text::ChooseScan):report->root.native(); break;
     case PickRight: tip=report->right.native(); break;
     default: tip.clear();
     }
@@ -126,13 +135,19 @@ void Window::showTool(Tool next,Path left,Path right) {
     }
     previousHover=-1;
     hover=-1;
-    hits.clear();
+    resetTabInteraction();
     hint(ShowTool);
     if (tool==Tool::Space) {
         ListView_SetItemCount(results,0);
         spaceFiles.clear();
         spaceGroup=-1;
         threshold=0;
+        if (spaceAddress) ShowWindow(spaceAddress,SW_HIDE);
+        spacePlot=spaceOrigin={};
+        spaceReturn.clear();
+        spaceMarks.clear();
+        spaceHot=spacePressed=-1;
+        spaceMotion=spaceHover=spaceNumber=graphMotion={};
     }
     sidebarFocus=false;
     cardCursor=-1;
@@ -170,6 +185,7 @@ void Window::showTool(Tool next,Path left,Path right) {
 void Window::releaseReport(bool keepHistory) {
     if (!report) return;
     if (report->tool==Tool::Space) {
+        if (skippedDialog) EndDialog(std::exchange(skippedDialog,nullptr),IDCANCEL);
         std::erase(spaceWindows,this);
         if (spaceWindows.empty() && !keepHistory) spaceHistory.clear();
     }
@@ -188,6 +204,9 @@ void Window::beginReport(Path root,Path right) {
     cachedSpace=false;
     countedFolders=totalFolders=0;
     if (tool==Tool::Space) {
+        spaceHot=spacePressed=-1;
+        spaceFrom=0;
+        spaceMarks.clear();
         spaceWindows.push_back(this);
         for (const auto peer:spaceWindows) {
             if (!peer->scanning || peer->report->hidden!=hidden || _wcsicmp(peer->report->root.c_str(),root.c_str())) continue;
@@ -209,6 +228,8 @@ void Window::beginReport(Path root,Path right) {
             report=previous;
             scanning=false;
             cachedSpace=true;
+            play(graphMotion,550);
+            play(spaceNumber,430);
             displaySpace(true);
             return;
         }
@@ -219,7 +240,7 @@ void Window::beginReport(Path root,Path right) {
     report->right=std::move(right);
     report->hidden=hidden;
     if (tool==Tool::TextDiff && (report->root.empty() || report->right.empty())) {
-        InvalidateRect(hwnd,nullptr,FALSE);
+        refreshReport();
         return;
     }
     if (tool==Tool::Compare) {
@@ -233,10 +254,17 @@ void Window::beginReport(Path root,Path right) {
         }
     }
     scanning=true;
+    displayedScanned=displayedChecked=0;
+    if (tool==Tool::Space) displaySpace(true);
     scanStarted=GetTickCount64();
     std::thread(&Analysis::run,report).detach();
     SetTimer(hwnd,30,100,nullptr);
-    InvalidateRect(hwnd,nullptr,FALSE);
+    refreshReport();
+}
+
+void Window::refreshReport() {
+    const RECT area{content.left,0,content.right,content.bottom+px(32)};
+    InvalidateRect(hwnd,&area,FALSE);
 }
 
 void Window::displayRows() {
@@ -259,7 +287,7 @@ void Window::displayRows() {
     }
     if (!rowIndex.empty()) enterList(results);
     ListView_SetItemCount(results,int(rowIndex.size()));
-    InvalidateRect(hwnd,nullptr,FALSE);
+    refreshReport();
 }
 
 void Window::layoutTool() {
@@ -279,8 +307,20 @@ void Window::layoutTool() {
     reportY=px(tool==Tool::Space?264:198);
     if (tool==Tool::Tags) reportY=px(132);
     if (tool==Tool::TextDiff) reportY=px(162);
-    const int width=content.right-content.left-px(32);
-    MoveWindow(results,content.left+px(16),reportY,width,content.bottom-reportY,TRUE);
+    const int span=content.right-content.left-px(32);
+    const bool showChart=tool==Tool::Space && !spaceCompact && span>=px(780) && content.bottom-reportY>=px(274);
+    const int chart=showChart?std::min(span*53/100,span-px(fileRanking()?466:404)):0;
+    const int width=span-chart;
+    if (tool==Tool::Space) {
+        spacePathBox={content.left+px(60),px(66),content.right-px(131),px(101)};
+        if (spaceAddress) {
+            SendMessageW(spaceAddress,WM_SETFONT,WPARAM(font),FALSE);
+            MoveWindow(spaceAddress,spacePathBox.left+px(4),px(73),spacePathBox.right-spacePathBox.left-px(8),px(22),TRUE);
+        }
+        spacePlot=showChart?RECT{content.left+px(16),reportY,content.left+chart,content.bottom-px(10)}:RECT{};
+        arrangeSpace();
+    }
+    MoveWindow(results,content.left+px(16)+chart,reportY,width,content.bottom-reportY,TRUE);
     const int available=width-px(20);
     const bool stats=tool==Tool::Compare || tool==Tool::Space;
     const int last=stats?px(110):std::max(px(132),available*40/100);
@@ -301,12 +341,20 @@ void Window::layoutTool() {
         sizes[2]=px(fileRanking()?165:86);
         if (reportFilter>=2 && !fileRanking() && available>=px(700)) sizes[2]=px(160);
         sizes[3]=(available-sizes[1]-sizes[2])*(reportFilter==3 && !fileRanking()?55:45)/100;
+        if (showChart) {
+            sizes[1]=px(98);
+            sizes[2]=px(fileRanking()?148:79);
+            const int extra=available-px(fileRanking()?495:428);
+            sizes[3]=extra>=px(110)?extra:0;
+        }
         sizes[0]=available-sizes[1]-sizes[2]-sizes[3];
     }
     for (int i=0;i<4;++i) {
         LVCOLUMNW col{LVCF_TEXT|LVCF_WIDTH};
         col.pszText=const_cast<LPWSTR>(tr(headers[i]));
         col.cx=sizes[i];
+        col.mask|=LVCF_FMT;
+        col.fmt=tool==Tool::Space && (i==1 || (i==2 && !fileRanking()))?LVCFMT_RIGHT:LVCFMT_LEFT;
         ListView_SetColumn(results,i,&col);
     }
     ListView_SetExtendedListViewStyleEx(results,LVS_EX_INFOTIP,tool==Tool::Space?LVS_EX_INFOTIP:0);
@@ -409,6 +457,7 @@ void Window::drawTool(HDC dc) {
     const auto scanTitle=scanning?tr(Text::Stop):scanLabel;
     button(dc,{edge-scanWidth,px(10),edge,px(48)},scanning?CancelScan:ScanAgain,active,0,
            scanning?L"\uE711":L"\uE72C",compactHeader?L"":scanTitle);
+    if (tool==Tool::Space) return drawSpace(dc);
     int y=px(66);
     if (!tagged) {
         const int mid=left+width/2;
@@ -449,7 +498,6 @@ void Window::drawTool(HDC dc) {
         action(LocateItem,tr(Text::LocateLeft),wide?84:75,row && !row->path.empty());
         action(LocateRight,tr(Text::LocateRight),wide?84:75,row && !row->other.empty());
     }
-    if (tool==Tool::Space) return drawSpace(dc);
     wstring status;
     if (scanning) {
         status=job.cancelled?tr(Text::Stopping):tr(Text::Scanned)+to_wstring(job.scanned.load())+tr(Text::Items);
@@ -571,7 +619,10 @@ LRESULT Window::toolNotify(NMHDR* header) {
         }
         return result;
     }
-    if (header->code==LVN_ITEMCHANGED || header->code==LVN_ODSTATECHANGED) InvalidateRect(hwnd,nullptr,FALSE);
+    if (header->code==LVN_ITEMCHANGED || header->code==LVN_ODSTATECHANGED) {
+        const RECT controls{content.left,px(60),content.right,reportY};
+        InvalidateRect(hwnd,&controls,FALSE);
+    }
     if (tool==Tool::Tags && header->code==NM_RCLICK) {
         auto point=reinterpret_cast<NMITEMACTIVATE*>(header)->ptAction;
         ClientToScreen(results,&point);
@@ -910,6 +961,46 @@ void Window::compareOptions() {
 }
 
 void Window::toolCommand(Command action,int index) {
+    if (action==SpaceView) {
+        if (spaceCompact==(index!=0)) return;
+        spaceCompact=index!=0;
+        layoutTool();
+        play(spaceMotion,260);
+        const RECT view{content.left,px(156),content.right,content.bottom+px(32)};
+        InvalidateRect(hwnd,&view,FALSE);
+        return;
+    }
+    if (action==SpaceDrives) {
+        SetFocus(results);
+        Popup menu;
+        const auto root=report->root.root_path();
+        for (const auto& drive:drives)
+            menu.add(drive.path.native().front(),drive.title(),L"\uEDA2",L"",!_wcsicmp(root.c_str(),drive.path.c_str()));
+        POINT point{spacePathBox.right,spacePathBox.bottom+px(4)};
+        ClientToScreen(hwnd,&point);
+        return openMenu(std::move(menu),point,SpaceDrives);
+    }
+    if (action==SpaceCrumb && index) {
+        auto path=report->root;
+        for (int i=0;i<index;++i) path=path.parent_path();
+        return changeSpaceRoot(std::move(path));
+    }
+    if (action==SpaceCrumb) {
+        if (!spaceAddress) {
+            spaceAddress=CreateWindowExW(0,WC_EDITW,L"",WS_CHILD|ES_AUTOHSCROLL,
+                0,0,0,0,hwnd,nullptr,GetModuleHandleW(nullptr),nullptr);
+            layoutTool();
+        }
+        sidebarFocus=false;
+        SendMessageW(tooltips,TTM_POP,0,0);
+        if (GetFocus()!=spaceAddress) SetWindowTextW(spaceAddress,report->root.c_str());
+        ShowWindow(spaceAddress,SW_SHOWNA);
+        SetFocus(spaceAddress);
+        SendMessageW(spaceAddress,EM_SETSEL,0,-1);
+        play(focusMotion,150);
+        InvalidateRect(hwnd,&spacePathBox,FALSE);
+        return;
+    }
     if (action==SyncFolders) {
         if (tool!=Tool::Compare || scanning || report->cancelled || !report->issue.empty()) return;
         if (!index) {
@@ -1010,6 +1101,7 @@ void Window::toolCommand(Command action,int index) {
         }
         const auto path=chooseFolder(hwnd,action==PickRight?tr(Text::ChooseRight):tr(Text::ChooseScan));
         if (path.empty()) return;
+        if (tool==Tool::Space) return changeSpaceRoot(path);
         return beginReport(action==PickRoot?path:report->root,action==PickRight?path:report->right);
     }
     if (action==ScanAgain) {
@@ -1022,7 +1114,9 @@ void Window::toolCommand(Command action,int index) {
         if (tool==Tool::Space && report->ready) return updateSpace();
         if (tool==Tool::Space) separateSpaceResult();
         report->cancelled=true;
-        if (tool==Tool::Space) updateSpace();
+        if (tool==Tool::Space) return updateSpace();
+        const RECT status{content.left,reportY-px(54),content.right,reportY};
+        InvalidateRect(hwnd,&status,FALSE);
         return;
     }
     if (action==SpaceUp) {
@@ -1031,10 +1125,11 @@ void Window::toolCommand(Command action,int index) {
             return displaySpace(true);
         }
         if (reportFilter!=0) return toolCommand(FilterReport,0);
-        if (report->root.has_relative_path()) beginReport(report->root.parent_path());
+        if (report->root.has_relative_path()) changeSpaceRoot(report->root.parent_path());
         return;
     }
     if (action==SpaceThreshold) {
+        if (threshold==index) return;
         threshold=index;
         return displaySpace(true);
     }
@@ -1047,6 +1142,7 @@ void Window::toolCommand(Command action,int index) {
     }
     if (action==FilterReport) {
         if (scanning && tool!=Tool::Space) return;
+        if (index==reportFilter && (tool!=Tool::Space || spaceGroup<0)) return;
         filterFrom+=(reportFilter-filterFrom)*filterMotion.value;
         reportFilter=index;
         play(filterMotion,350);
@@ -1080,7 +1176,7 @@ void Window::toolCommand(Command action,int index) {
         return;
     }
     if (action==SpaceDrill && !fileRanking() && report->rows[rowIndex[ListView_GetNextItem(results,-1,LVNI_SELECTED)]].directory())
-        return beginReport(paths.front());
+        return changeSpaceRoot(paths.front());
     if (action==LocateItem || action==LocateRight || action==SpaceDrill) {
         const bool compare=tool==Tool::Compare && dual;
         const auto& path=paths.front();

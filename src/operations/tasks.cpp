@@ -142,6 +142,7 @@ void Window::transferNotice(bool show) {
 void Window::finishJob(unsigned number) {
     auto& job=*std::ranges::find(jobs,number,&Job::number);
     const auto completedJob=job.progress;
+    std::unordered_map<wstring,wstring> renamed;
     spaceHistory.clear();
     {
         std::unique_lock guard(completedJob->lock);
@@ -168,9 +169,17 @@ void Window::finishJob(unsigned number) {
         if (size_t(completed)!=completedJob->results.size()) queueErrors=true;
         if (completed) {
             FileEdit inverse{Recycle,std::move(completedJob->created)};
-            if (job.action==Cut) inverse={Cut,std::move(completedJob->moves)};
+            if (job.localRename()) {
+                if (job.action==Rename && tool==Tool::Browse) {
+                    for (const auto& row:completedJob->results)
+                        renamed.emplace(row.source.native(),row.actual.native());
+                }
+                updateTagPaths(job.expected,job.playback==Undo);
+                inverse={job.action,std::move(job.expected)};
+            }
+            if (job.action==Cut && !job.playback) inverse={Cut,std::move(completedJob->moves)};
             if (job.action==Recycle) inverse.action=Restore;
-            if (job.action==Cut || job.action==Recycle || job.action==PermanentDelete) {
+            if ((job.action==Cut && !job.playback) || job.action==Recycle || job.action==PermanentDelete) {
                 Changes moved;
                 for (auto& row:completedJob->results) {
                     if (row.state!=Text::Completed) continue;
@@ -274,10 +283,18 @@ void Window::finishJob(unsigned number) {
     layout();
     if (tool!=Tool::Browse) return;
     for (int i=0;i<=int(dual);++i) {
-        if (editing || !jobs.empty()) {
+        if (editing || (!jobs.empty() && renamed.empty())) {
             SetTimer(hwnd,10+i,240,nullptr);
             continue;
         }
         refresh(i);
+        if (renamed.empty()) continue;
+        auto& selection=panes[i].current().selection;
+        std::unordered_set<wstring> updated;
+        for (const auto& path:selection) {
+            const auto found=renamed.find(path);
+            updated.insert(found==renamed.end()?path:found->second);
+        }
+        selection.swap(updated);
     }
 }

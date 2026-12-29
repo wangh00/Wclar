@@ -676,6 +676,8 @@ void Window::trackRow(HWND list,POINT point) {
     redraw(hoverList,hoverRow);
     hoverList=list;
     hoverRow=row;
+    if (tool==Tool::Space && (list==results || previousListHover==results))
+        trackSpace(list==results?row:-1);
     if (list==panes[0].list || list==panes[1].list) scheduleSizes(list==panes[1].list,false);
     redraw(list,row);
 }
@@ -833,25 +835,26 @@ static void paintListTransition(Window& window,HWND list) {
 
 static LRESULT CALLBACK listProcedure(HWND list,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) {
     auto& window=*reinterpret_cast<Window*>(data);
-    if (msg==WM_NCMOUSEMOVE && w==HTVSCROLL && window.hotBar!=list) {
+    const bool enterBar=msg==WM_NCMOUSEMOVE && w==HTVSCROLL && window.hotBar!=list;
+    const bool leaveBar=msg==WM_NCMOUSELEAVE && window.hotBar==list;
+    if (enterBar) {
         window.hotBar=list;
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE|TME_NONCLIENT,list,0};
         TrackMouseEvent(&track);
-        RedrawWindow(list,nullptr,nullptr,RDW_FRAME|RDW_INVALIDATE);
     }
-    if (msg==WM_NCMOUSELEAVE && window.hotBar==list) {
-        window.hotBar=nullptr;
-        RedrawWindow(list,nullptr,nullptr,RDW_FRAME|RDW_INVALIDATE);
-    }
-    if (msg==WM_NCPAINT && (GetWindowLongW(list,GWL_STYLE)&WS_VSCROLL)) {
+    if (leaveBar) window.hotBar=nullptr;
+    if ((enterBar || leaveBar || msg==WM_NCPAINT) && (GetWindowLongW(list,GWL_STYLE)&WS_VSCROLL)) {
         const auto result=DefSubclassProc(list,msg,w,l);
         SCROLLBARINFO bar{sizeof(bar)};
         if (!GetScrollBarInfo(list,OBJID_VSCROLL,&bar) || bar.rgstate[0]&STATE_SYSTEM_INVISIBLE) return result;
         RECT box;
         GetWindowRect(list,&box);
         OffsetRect(&bar.rcScrollBar,-box.left,-box.top);
-        const auto dc=GetWindowDC(list);
+        const auto target=GetWindowDC(list);
         const auto r=bar.rcScrollBar;
+        HDC buffer{};
+        const auto frame=BeginBufferedPaint(target,&r,BPBF_COMPATIBLEBITMAP,nullptr,&buffer);
+        const auto dc=frame?buffer:target;
         const bool hot=window.hotBar==list;
         const int x=(r.left+r.right)/2;
         const int radius=window.px(hot?4:2);
@@ -865,7 +868,8 @@ static LRESULT CALLBACK listProcedure(HWND list,UINT msg,WPARAM w,LPARAM l,UINT_
             label(dc,{r.left,r.top,r.right,r.top+bar.dxyLineButton},L"\uE70E",window.symbolSmall,muted,DT_CENTER);
             label(dc,{r.left,r.bottom-bar.dxyLineButton,r.right,r.bottom},L"\uE70D",window.symbolSmall,muted,DT_CENTER);
         }
-        ReleaseDC(list,dc);
+        if (frame) EndBufferedPaint(frame,TRUE);
+        ReleaseDC(list,target);
         return result;
     }
     if (window.wallpaper && (msg==WM_MOUSEWHEEL || msg==WM_VSCROLL || msg==WM_HSCROLL ||
@@ -1145,7 +1149,7 @@ void Window::tick() {
     const auto now=animationTime();
     bool running=false;
     const bool resizing=taskMotion.duration || previewMotion.duration;
-    for (auto motion:{&launchMotion,&tabMotion,&sideMotion,&hoverMotion,&focusMotion,&graphMotion,&reveal,&pressMotion,&filterMotion,&taskMotion,&previewMotion,&treeMotion,&pathMotion,
+    for (auto motion:{&launchMotion,&tabMotion,&sideMotion,&hoverMotion,&focusMotion,&graphMotion,&spaceMotion,&spaceHover,&spaceNumber,&reveal,&pressMotion,&filterMotion,&taskMotion,&previewMotion,&treeMotion,&pathMotion,
                       &rowMotion,&scrollMotion,&wheelMotion,&tabSizeMotion,&dragMotion,&paneMotion,&imageMotion}) {
         if (!motion->duration) continue;
         const float previous=motion->value;
@@ -1156,6 +1160,20 @@ void Window::tick() {
             running=true;
             motion->value=spring?1-std::exp(-7.f*t)*(std::cos(7.f*t)+std::sin(7.f*t)):
                 1-(1-t)*(1-t)*(1-t);
+        }
+        if (motion==&spaceMotion && !motion->duration) {
+            spaceOrigin={};
+            spaceReturn.clear();
+        }
+        if (motion==&spaceMotion || motion==&spaceHover || motion==&spaceNumber || motion==&graphMotion) {
+            if (tool!=Tool::Space) continue;
+            if (motion==&spaceNumber || motion==&graphMotion || IsRectEmpty(&spacePlot)) {
+                const RECT meter{content.left,px(104),content.right,px(172)};
+                InvalidateRect(hwnd,&meter,FALSE);
+                continue;
+            }
+            InvalidateRect(hwnd,&spacePlot,FALSE);
+            continue;
         }
         if (motion==&launchMotion) {
             const auto offset=[&](float value) { return int(std::round(px(22)*(1-value))); };
@@ -1197,7 +1215,9 @@ void Window::tick() {
         }
         if (motion==&scrollMotion) {
             auto& position=scrollTree?scroll:computerScroll;
-            position=std::clamp(int(std::round(scrollFrom+(scrollTo-scrollFrom)*motion->value)),0,scrollTree?maxScroll:computerMaxScroll);
+            const int next=std::clamp(int(std::round(scrollFrom+(scrollTo-scrollFrom)*motion->value)),0,scrollTree?maxScroll:computerMaxScroll);
+            if (position==next) continue;
+            position=next;
             InvalidateRect(hwnd,scrollTree?&sidebar:&content,FALSE);
             continue;
         }
@@ -1240,8 +1260,26 @@ void Window::tick() {
             InvalidateRect(hwnd,&dirty,FALSE);
             continue;
         }
-        if (motion==&sideMotion || motion==&treeMotion) {
+        if (motion==&sideMotion) {
+            const auto position=[&](float value) { return sideFrom+int((sideTarget-sideFrom)*value)-scroll; };
+            const auto inset=[&](float value) { return int(px(4)*std::max(0.f,4*value*(1-value))); };
+            const int from=position(previous),to=position(motion->value);
+            if (from==to && inset(previous)==inset(motion->value)) continue;
+            const RECT lens{0,std::min(from,to)-px(10),sidebar.right,std::max(from,to)+px(42)};
+            InvalidateRect(hwnd,&lens,FALSE);
+            continue;
+        }
+        if (motion==&treeMotion) {
             InvalidateRect(hwnd,&sidebar,FALSE);
+            continue;
+        }
+        if (motion==&focusMotion) {
+            const auto edit=GetFocus();
+            const auto& current=pane();
+            if (edit!=current.address && edit!=current.filter) continue;
+            auto field=edit==current.address?current.addressBox:current.filterBox;
+            InflateRect(&field,px(4),px(4));
+            InvalidateRect(hwnd,&field,FALSE);
             continue;
         }
         if (motion==&pathMotion) {
@@ -1259,7 +1297,7 @@ void Window::tick() {
         const RECT header{sidebar.right,0,content.right,tool==Tool::Space?reportY:px(198)};
         InvalidateRect(hwnd,&header,FALSE);
     }
-    if (resizing && tool==Tool::Browse) layout();
+    if (resizing && tool==Tool::Browse) layout(Layout::Animation);
     ticking=running;
     if (running && frameWait) requestFrame();
     if (!running && !frameWait) KillTimer(hwnd,31);
@@ -1285,12 +1323,12 @@ void Window::drawCheck(HDC dc,RECT icon,bool selected) {
     if (selected) label(dc,box,L"\uE73E",symbolSmall,white,DT_CENTER);
 }
 
-COLORREF Window::selectionTint() const {
+COLORREF Window::accentColor(int index) {
     const COLORREF colors[]{night?RGB(164,190,229):RGB(62,106,164),RGB(50,136,247),RGB(30,174,128),RGB(157,113,238)};
-    return colors[accentIndex];
+    return colors[index];
 }
 
-static COLORREF mixColor(COLORREF a,COLORREF b,float amount) {
+COLORREF mixColor(COLORREF a,COLORREF b,float amount) {
     const auto channel=[&](int x,int y) { return int(x+(y-x)*amount); };
     return RGB(channel(GetRValue(a),GetRValue(b)),channel(GetGValue(a),GetGValue(b)),channel(GetBValue(a),GetBValue(b)));
 }
@@ -1316,7 +1354,8 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
     }
     const bool paper=wallpaper && backdropLayout.right && transparency[2];
     const bool files=list==panes[0].list || list==panes[1].list;
-    const bool names=files || list==log || (list==results && (tool==Tool::Tags || (tool==Tool::Space && fileRanking())));
+    const bool space=list==results && tool==Tool::Space;
+    const bool names=files || list==log || space || (list==results && tool==Tool::Tags);
     const bool tracking=paint.hdr.hwndFrom==hoverList && hoverRow>=0;
     const COLORREF hoverShade=night?RGB(46,49,55):RGB(229,233,238);
     const COLORREF selectedHover=night?RGB(80,84,93):RGB(197,202,208);
@@ -1341,10 +1380,10 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
         const bool selected=(state&LVIS_SELECTED)!=0;
         const bool focused=(state&LVIS_FOCUSED) && GetFocus()==list && !(SendMessageW(list,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS);
         const bool scrolling=list==enteringList && wheelMotion.duration;
-        const bool hot=!scrolling && tracking && index==hoverRow;
+        const bool hot=!scrolling && ((tracking && index==hoverRow) || (space && index==spaceHot));
         const bool leaving=!scrolling && rowMotion.duration && previousListHover==list && previousRow==index;
         const float amount=hot?rowMotion.value:leaving?1-rowMotion.value:0;
-        const auto tint=selectionTint();
+        const auto tint=space?spaceColor(index):selectionTint();
         const auto stripe=index%2?mixColor(white,ink,.016f):white;
         auto area=paint.rc;
         if (!paper) fill(dc,area,stripe);
@@ -1388,17 +1427,28 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
             cell.right-=px(8);
             if (col) {
                 cell.left+=px(9);
-                label(dc,cell,text,font,muted,files && col==4?DT_PATH_ELLIPSIS:DT_LEFT);
+                const bool numeric=space && (col==1 || (col==2 && !fileRanking()));
+                label(dc,cell,text,font,space && col==1?ink:muted,numeric?DT_RIGHT:files && col==4?DT_PATH_ELLIPSIS:DT_LEFT);
                 continue;
             }
             RECT icon;
             ListView_GetItemRect(list,index,&icon,LVIR_ICON);
             const int saved=SaveDC(dc);
             IntersectClipRect(dc,cell.left,cell.top,cell.right+px(8),cell.bottom);
-            ImageList_Draw(images,info.item.iImage,dc,icon.left+px(2),icon.top,ILD_TRANSPARENT);
+            if (space && !fileRanking() && (reportFilter>=2 || !IsRectEmpty(&spacePlot))) {
+                const int radius=px(5);
+                Gdiplus::Graphics graph(dc);
+                graph.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::Color color;
+                color.SetFromCOLORREF(tint);
+                Gdiplus::SolidBrush brush(color);
+                graph.FillEllipse(&brush,int(icon.left)+px(8),center-radius,2*radius,2*radius);
+            }
+            if (!space || fileRanking() || (!reportFilter && IsRectEmpty(&spacePlot)))
+                ImageList_Draw(images,info.item.iImage,dc,icon.left+px(2),icon.top,ILD_TRANSPARENT);
             if (files && checkItems && (selected || hot)) drawCheck(dc,icon,selected);
             cell.left=icon.right+px(5);
-            if (!tags.empty()) {
+            if (!tags.empty() && (!space || fileRanking())) {
                 const auto mask=tagMask(files?panes[list==panes[1].list].visible[index]->path():
                     tool==Tool::Space?spaceFiles[index]->path:report->rows[rowIndex[index]].path);
                 const int count=std::popcount(mask);

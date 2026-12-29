@@ -51,7 +51,7 @@ enum Command {
     SaveSearch, LoadSearch, RemoveSearch, SyncFolders, FileHashes, RemoteConnections, RemoteUpload, RemoteDownload, EditColumnFilter, ClearCriterion,
     PairNav, SwapViews, FlatFiles, ExportRows, ExportPicked, FileTimes, HardLink, SymbolicLink, Junction, CompareOptions,
     FitImage, OriginalImage, RotateImage, PanImage, TextOptions, FindPreview, WrapPreview, NumberPreview,
-    RetryFailed, FilterFailures
+    RetryFailed, FilterFailures, SpaceView, SpaceCrumb, SpaceDrives, SelectPreviewTab
 };
 
 struct CommandOption {
@@ -311,6 +311,7 @@ struct Change {
     bool directory=false;
     std::shared_ptr<ITEMIDLIST> recycled;
     Bytes contents=0;
+    LONGLONG changed=0;
 };
 using Changes = vector<Change>;
 
@@ -365,6 +366,7 @@ struct Job {
     bool started=false;
     std::shared_ptr<Transfer> progress;
     std::shared_ptr<TransferPlan> plan;
+    bool localRename() const { return (action==Rename || action==Cut) && !expected.empty(); }
     bool uses(const Path& root) const;
     void paths(const std::function<void(const Path&,bool)>& visit) const;
     std::shared_ptr<void> reserve() const;
@@ -427,6 +429,7 @@ Result extractArchive(const Job& job,Transfer& transfer);
 bool validName(const wstring& name);
 DWORD createSymbolicLink(const Path& link,const Path& source,DWORD options);
 bool applyNames(HWND parent, Changes& changes, bool reverse);
+wstring runNames(const Job& job,Transfer& transfer);
 wstring prompt(HWND parent, LPCWSTR caption, const wstring& initial);
 
 enum class Material;
@@ -459,7 +462,10 @@ struct Window {
     std::shared_ptr<FileIcons> fileIcons;
     std::shared_ptr<GridCache> thumbnails;
     std::shared_ptr<PropertyQueue> properties;
-    wstring metadataCell(Pane& p,const Entry& item,int column);
+    wstring metadataCell(Pane& p,int row,int column);
+    void refreshMetadata();
+    void refreshTiles();
+    void refreshReadyRow(int side,int row,const Path& path,bool grid);
     UINT_PTR gridUpdate=0,metadataUpdate=0;
     void arrangeView(Pane& p);
     LRESULT drawGrid(Pane& p,NMLVCUSTOMDRAW& draw);
@@ -578,6 +584,7 @@ struct Window {
     void crumbMenu(int side,int index);
     unsigned crumbGeneration=0;
     void showCrumbs(CrumbResult& result);
+    void resetTabInteraction();
     void finishDrag(POINT point);
     int dragSide=0, dragIndex=0, dragTarget=-1;
     POINT dragStart{};
@@ -664,13 +671,38 @@ struct Window {
     vector<size_t> rowIndex;
     int reportFilter=0, reportY=0;
     bool scanning=false;
+    size_t displayedScanned=0,displayedChecked=0;
     inline static std::deque<std::shared_ptr<Analysis>> spaceHistory;
     inline static vector<Window*> spaceWindows;
+    HWND skippedDialog{};
     void releaseReport(bool keepHistory=false);
     void separateSpaceResult();
     RankedFiles spaceFiles;
     int spaceGroup=-1, threshold=0;
-    bool cachedSpace=false;
+    bool cachedSpace=false,spaceCompact=false;
+    struct SpaceMark {
+        RECT rect{};
+        int row;
+        Bytes bytes;
+        float start=0,sweep=0;
+        int count=1;
+    };
+    vector<SpaceMark> spaceMarks;
+    HWND spaceAddress{};
+    RECT spacePathBox{},spacePlot{},spaceOrigin{};
+    Path spaceReturn;
+    int spaceHot=-1,spacePressed=-1;
+    DWORD spaceClick=0;
+    Bytes spaceFrom=0;
+    Transition spaceMotion,spaceHover,spaceNumber;
+    HFONT spaceFont{};
+    void arrangeSpace();
+    void paintSpacePlot(HDC dc);
+    COLORREF spaceColor(int row) const;
+    int spaceAt(POINT pt) const;
+    void trackSpace(int row);
+    void selectSpace(int row);
+    void changeSpaceRoot(Path path);
     bool fileRanking() const { return reportFilter==1 || spaceGroup>=0; }
     size_t countedFolders=0, totalFolders=0;
     ULONGLONG scanStarted=0;
@@ -686,7 +718,8 @@ struct Window {
     wstring closingName;
     int motionLevel=2,accentIndex=0;
     wstring fontFamily;
-    COLORREF selectionTint() const;
+    static COLORREF accentColor(int index);
+    COLORREF selectionTint() const { return accentColor(accentIndex); }
     void setMotion();
     void switchPane(int side);
     Transition previewMotion, taskMotion, treeMotion, pathMotion, launchMotion;
@@ -767,7 +800,8 @@ struct Window {
     void create(const Path& initial,const Tab* detached);
     void setFonts();
     void prepareAddress(int side);
-    void layout();
+    enum class Layout { Full, Animation, Filter };
+    void layout(Layout reason=Layout::Full);
     void paint(HDC dc);
     void button(HDC dc, RECT r, Command cmd, int side, int index, const wstring& icon,
                 const wstring& name, bool selected=false, bool enabled=true);
@@ -786,6 +820,7 @@ struct Window {
     void navigate(Path path, bool historyStep = false, Path select = {});
     void selectTab(int index,bool created=false);
     void toggleDual();
+    void refreshSelection();
     void schedulePreview();
     void showPreview();
     int quarterTurns=0;
@@ -805,6 +840,7 @@ struct Window {
     void dragSelection(int side);
     void showTool(Tool next,Path left={},Path right={});
     void beginReport(Path root, Path right={});
+    void refreshReport();
     void displayRows();
     void updateSpace();
     void skippedItems();

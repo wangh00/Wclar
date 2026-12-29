@@ -91,6 +91,11 @@ void Window::showCrumbs(CrumbResult& result) {
     openMenu(std::move(menu),result.point,CrumbMenu);
 }
 
+void Window::resetTabInteraction() {
+    if (drag==SwitchTab) ReleaseCapture();
+    hits.clear();
+}
+
 void Window::tabAction(int action) {
     auto& p=pane();
     auto& current=p.tabs[menuTab];
@@ -109,6 +114,7 @@ void Window::tabAction(int action) {
         if (p.index>menuTab) ++p.index;
         return selectTab(menuTab+1,true);
     }
+    resetTabInteraction();
     p.remember();
     const bool replace=p.index!=menuTab && !p.current().pinned && (action==4 || p.index>menuTab);
     int selected=replace?menuTab:p.index;
@@ -120,7 +126,6 @@ void Window::tabAction(int action) {
         if (i<selected) --selected;
     }
     p.index=selected;
-    hits.clear();
     tabMotion={};
     if (replace) start(active);
     InvalidateRect(hwnd,nullptr,FALSE);
@@ -156,6 +161,7 @@ void Window::moveTab(int side,int index,Window* target,int to) {
         command(CloseTab,index);
         return;
     }
+    resetTabInteraction();
     source.tabs.erase(source.tabs.begin()+index);
     if (index==source.index) {
         source.index=std::min(index,int(source.tabs.size())-1);
@@ -163,7 +169,6 @@ void Window::moveTab(int side,int index,Window* target,int to) {
         start(side);
     }
     if (index<source.index) --source.index;
-    hits.clear();
     InvalidateRect(hwnd,nullptr,FALSE);
 }
 

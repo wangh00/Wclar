@@ -56,7 +56,7 @@ class FolderSizes {
     std::condition_variable wake;
     std::deque<SizeRequest> requests;
     Path file;
-    bool clearing=false, stopping=false;
+    bool stopping=false;
     unsigned transfers=0;
     vector<SizeRequest> batch;
     std::thread worker;
@@ -75,7 +75,11 @@ public:
     void invalidate(const Path& path,bool removed=false);
     std::atomic_bool hasTree=false,linksChanged=false;
     std::atomic<Bytes> diskBytes=0;
+    enum class CacheState { Ready, Measuring, Clearing, Failed };
+    std::atomic<CacheState> cacheState=CacheState::Ready;
+    void measureCache();
     void clear();
+    void invalidateBatch(const ChangedPaths& changes);
     void shrink();
     void transfer(bool started);
     ~FolderSizes();

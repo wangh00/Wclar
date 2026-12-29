@@ -514,6 +514,17 @@ struct GridCache {
     }
 };
 
+void Window::refreshTiles() {
+    if (!thumbnails) return;
+    for (const auto& [path,tile]:thumbnails->entries) {
+        if (!tile->ready || !tile->image) continue;
+        for (int side=0;side<2;++side) {
+            const int row=std::exchange(tile->rows[side],-1);
+            if (row>=0) refreshReadyRow(side,row,path,true);
+        }
+    }
+}
+
 void Window::trimImages(bool minimized) {
     if (minimized) {
         clearListFrame();

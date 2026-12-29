@@ -309,7 +309,7 @@ void Window::toggleMedia() {
     if (player) {
         const auto hr=mediaPlaying?player->instance->Pause():player->instance->Play();
         if (SUCCEEDED(hr)) mediaPlaying=!mediaPlaying;
-        InvalidateRect(hwnd,nullptr,FALSE);
+        InvalidateRect(hwnd,&previewRect,FALSE);
         return;
     }
     const auto files=pane().selected();
@@ -325,7 +325,7 @@ void Window::toggleMedia() {
     ShowWindow(previewText,SW_HIDE);
     ShowWindow(mediaHost,SW_SHOWNA);
     SetTimer(hwnd,67,400,nullptr);
-    InvalidateRect(hwnd,nullptr,FALSE);
+    InvalidateRect(hwnd,&previewRect,FALSE);
 }
 
 void Window::checkMedia() {
@@ -333,7 +333,7 @@ void Window::checkMedia() {
     if (!player || FAILED(player->instance->GetState(&state))) return;
     if (state==MFP_MEDIAPLAYER_STATE_STOPPED) {
         stopMedia();
-        InvalidateRect(hwnd,nullptr,FALSE);
+        InvalidateRect(hwnd,&previewRect,FALSE);
     }
 }
 
@@ -417,7 +417,10 @@ void Window::schedulePreview() {
         previewName.clear();
         previewInfo.clear();
     }
-    if (preview) SetTimer(hwnd,20,105,nullptr);
+    if (preview) {
+        InvalidateRect(hwnd,&previewRect,FALSE);
+        SetTimer(hwnd,20,105,nullptr);
+    }
 }
 
 void Window::showPreview() {
@@ -455,7 +458,7 @@ void Window::showPreview() {
             }).detach();
         }
     }
-    InvalidateRect(hwnd,nullptr,FALSE);
+    InvalidateRect(hwnd,&previewRect,FALSE);
 }
 
 static LRESULT CALLBACK previewProcedure(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR param) {

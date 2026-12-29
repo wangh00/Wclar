@@ -543,6 +543,11 @@ void Window::chooseMenu(Command source,int result,POINT point) {
     if (source==TextOptions) return previewAction(TextOptions,result);
     if (source==RemoteConnections) return connections(result);
     if (source==SyncFolders) return toolCommand(SyncFolders,result);
+    if (source==SpaceDrives) {
+        for (int i=0;i<int(drives.size());++i)
+            if (drives[i].path.native().front()==result) return command(DriveOpen,i);
+        return showError(hwnd,tr(Text::OfflineVolume));
+    }
     if (source==QueueMenu) {
         if (result==speedBase-1) {
             notifyTransfers=!notifyTransfers;
@@ -689,6 +694,7 @@ void Window::paste(const Path& destination,bool link) {
 }
 
 void Window::command(Command action,int index) {
+    if (action==SpaceView || action==SpaceCrumb || action==SpaceDrives) return toolCommand(action,index);
     if (action>=FitImage && action<=NumberPreview) return previewAction(action,index);
     if (action==CompareOptions) return compareOptions();
     if (action==RemoteConnections) return connections();
@@ -820,6 +826,7 @@ void Window::command(Command action,int index) {
     if (action==UsePane) return shellCommand(action);
     if (action==RecyclePage) return openShell();
     if (action>=ShellBack && action<=ShellRefresh) return shellCommand(action);
+    if (action==TreeOpen && tool==Tool::Space) return changeSpaceRoot(tree[index].path);
     if (action==TreeOpen) return navigate(tree[index].path);
     const bool knownFolder=action==Place && index>0 && size_t(index)<places.size();
     if (tool==Tool::Computer && (action==DriveOpen || knownFolder)) {
@@ -831,6 +838,7 @@ void Window::command(Command action,int index) {
             driveTarget=drive.path;
             return driveCommand(UnlockDrive);
         }
+        if (tool==Tool::Space) return changeSpaceRoot(drive.path);
         return navigate(drive.path);
     }
     if (action==Place) {
@@ -921,15 +929,16 @@ void Window::command(Command action,int index) {
         side.countSelection(true);
         SendMessageW(side.list,WM_SETREDRAW,TRUE,0);
         schedulePreview();
-        RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        refreshSelection();
+        RedrawWindow(side.list,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
         return;
     }
-    if (action==InfoPane) {
-        if (preview && infoPane) return command(Preview);
-        infoPane=true;
+    if (action==InfoPane || action==SelectPreviewTab) {
+        if (action==InfoPane && preview && infoPane) return command(Preview);
+        infoPane=action==InfoPane || index==1;
         if (!preview) return command(Preview);
+        layout();
         schedulePreview();
-        InvalidateRect(hwnd,nullptr,FALSE);
         return;
     }
     if (action==PasteLink) return paste(tab().path,true);
@@ -1009,6 +1018,7 @@ void Window::command(Command action,int index) {
     case CloseTab:
         paired=false;
         if (index>=int(p.tabs.size()) || p.tabs[index].pinned) return;
+        resetTabInteraction();
         if (p.tabs.size()==1) {
             if (!dual) {SendMessageW(hwnd,WM_CLOSE,0,0);return;}
             if (active==0) {
@@ -1176,7 +1186,7 @@ void Window::command(Command action,int index) {
         const auto job=index?std::ranges::find(jobs,unsigned(index),&Job::number):jobs.begin();
         if (job==jobs.end()) return;
         if (action==PauseJob && (!job->started || (job->action!=Copy && job->action!=Cut &&
-            job->action!=PermanentDelete && job->action!=Recycle))) return;
+            job->action!=PermanentDelete && job->action!=Recycle && !job->localRename()))) return;
         auto& task=*job->progress;
         if (action==CancelJob) task.cancelled=true;
         task.paused=!task.cancelled && !task.paused;
@@ -1358,6 +1368,38 @@ bool Window::key(MSG& msg) {
     }
     const bool ctrl=GetKeyState(VK_CONTROL)<0, shift=GetKeyState(VK_SHIFT)<0, alt=GetKeyState(VK_MENU)<0;
     const auto key=msg.wParam;
+    const bool editPath=!shift && ((ctrl && !alt && key=='L') || (alt && !ctrl && key=='D') || (!alt && !ctrl && key==VK_F4));
+    if (tool==Tool::Space) {
+        if (editPath || (alt && key==VK_DOWN)) {
+            command(editPath?SpaceCrumb:SpaceDrives);
+            return true;
+        }
+        if (msg.hwnd==spaceAddress) {
+            if (ctrl && key=='A') {
+                SendMessageW(spaceAddress,EM_SETSEL,0,-1);
+                return true;
+            }
+            if (key==VK_ESCAPE || key==VK_TAB || (key==VK_RETURN && !GetWindowTextLengthW(spaceAddress))) {
+                SetFocus(results);
+                return true;
+            }
+            if (key!=VK_RETURN) return false;
+            const auto input=controlText(spaceAddress);
+            const auto path=absolutePath(input,report->root);
+            if (!PathIsUNCW(path.c_str()) && !PathIsNetworkPathW(path.c_str())) {
+                const DWORD flags=GetFileAttributesW(path.c_str());
+                if (flags==INVALID_FILE_ATTRIBUTES || !(flags&FILE_ATTRIBUTE_DIRECTORY)) {
+                    const auto message=errorText(flags==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_DIRECTORY);
+                    EDITBALLOONTIP balloon{sizeof(balloon),tr(Text::SpacePath),message.c_str(),TTI_ERROR};
+                    SendMessageW(spaceAddress,EM_SHOWBALLOONTIP,0,LPARAM(&balloon));
+                    return true;
+                }
+            }
+            SetFocus(results);
+            if (path!=report->root) changeSpaceRoot(path);
+            return true;
+        }
+    }
     if (tool==Tool::Browse && msg.hwnd==pane().list && !sidebarFocus) {
         const auto chord=MAKEWORD(key,(ctrl?HOTKEYF_CONTROL:0)|(shift?HOTKEYF_SHIFT:0)|(alt?HOTKEYF_ALT:0));
         const auto option=std::ranges::find(commands,chord,&CommandOption::key);
@@ -1511,7 +1553,7 @@ bool Window::key(MSG& msg) {
         SetFocus(control);
         SendMessageW(control,EM_SETSEL,0,-1);
     };
-    if (!shift && ((ctrl && !alt && key=='L') || (alt && !ctrl && key=='D') || (!alt && !ctrl && key==VK_F4))) {focusEdit(p.address);return true;}
+    if (editPath) {focusEdit(p.address);return true;}
     if (alt && key=='P') {command(Preview);return true;}
     if (ctrl && !alt && shift && key>='1' && key<='9') {
         constexpr Command layouts[]{ExtraIcons,LargeIcons,MediumIcons,SmallIcons,ListMode,Details,TilesMode,ContentMode,Details};

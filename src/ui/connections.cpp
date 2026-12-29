@@ -2,6 +2,7 @@
 #include "menu.h"
 #include "ids.h"
 #include <commdlg.h>
+#include <optional>
 #include <uxtheme.h>
 #include "filesystem/remote.h"
 #include <curl/curl.h>
@@ -15,7 +16,7 @@ struct ConnectionDialog {
     wstring certificate;
     wstring privateKey;
 
-    void fields(HWND dialog) {
+    void fields(HWND dialog,std::optional<Protocol> previous={}) {
         const bool bucket=profile.protocol==Protocol::S3;
         const bool ssh=profile.protocol==Protocol::Sftp;
         const bool tls=profile.protocol==Protocol::Ftps;
@@ -23,39 +24,68 @@ struct ConnectionDialog {
         const LPCWSTR examples[]{L"ftp://192.168.1.100:21/files",L"ftp://host:21 (TLS)   /   ftps://host:990",
             L"sftp://192.168.1.100:22/",L"https://host/dav",L"https://s3.us-east-1.amazonaws.com/bucket"};
         SetDlgItemTextW(dialog,ID_HINT,examples[int(profile.protocol)]);
-        SetDlgItemTextW(dialog,ID_REMOTE_USER_LABEL,bucket?L"Access Key ID":tr(Text::RemoteUser));
-        SetDlgItemTextW(dialog,ID_REMOTE_SECRET_LABEL,bucket?L"Secret Access Key":tr(Text::RemotePassword));
-        SetDlgItemTextW(dialog,ID_REMOTE_EXTRA_LABEL,tr(tls?Text::RemoteCA:bucket?Text::RemoteRegion:Text::RemoteKey));
-        const auto& extraValue=bucket?profile.region:tls?certificate:privateKey;
-        SetDlgItemTextW(dialog,ID_REMOTE_EXTRA,extraValue.c_str());
-        for (const int id:{ID_REMOTE_EXTRA_LABEL,ID_REMOTE_EXTRA})
-            ShowWindow(GetDlgItem(dialog,id),extra?SW_SHOWNA:SW_HIDE);
-        ShowWindow(GetDlgItem(dialog,ID_REMOTE_BROWSE),ssh || tls?SW_SHOWNA:SW_HIDE);
+        const bool wasBucket=previous==Protocol::S3;
+        const bool wasExtra=previous==Protocol::Sftp || previous==Protocol::Ftps || wasBucket;
+        if (!previous || wasBucket!=bucket)
+            SetDlgItemTextW(dialog,ID_REMOTE_USER_LABEL,bucket?L"Access Key ID":tr(Text::RemoteUser));
+        const auto secret=ssh && !privateKey.empty()?Text::RemoteSecret:Text::RemotePassword;
+        const auto secretLabel=bucket?L"Secret Access Key":tr(secret);
+        if (controlText(GetDlgItem(dialog,ID_REMOTE_SECRET_LABEL))!=secretLabel)
+            SetDlgItemTextW(dialog,ID_REMOTE_SECRET_LABEL,secretLabel);
+        if (extra) {
+            SetDlgItemTextW(dialog,ID_REMOTE_EXTRA_LABEL,tr(tls?Text::RemoteCA:bucket?Text::RemoteRegion:Text::RemoteKey));
+            const auto& value=bucket?profile.region:tls?certificate:privateKey;
+            if (controlText(GetDlgItem(dialog,ID_REMOTE_EXTRA))!=value)
+                SetDlgItemTextW(dialog,ID_REMOTE_EXTRA,value.c_str());
+        }
+        if (previous) {
+            for (const auto protocol:{*previous,profile.protocol}) {
+                const auto button=GetDlgItem(dialog,ID_REMOTE_FTP+int(protocol));
+                BufferedPaintStopAllAnimations(button);
+                InvalidateRect(button,nullptr,FALSE);
+            }
+            if (extra==wasExtra && bucket==wasBucket) return;
+        }
 
-        RECT layout{0,0,324,extra?262:222};
-        MapDialogRect(dialog,&layout);
-        SetWindowPos(dialog,nullptr,0,0,layout.right,layout.bottom,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
-        clipFrame(dialog,dialog);
-        InvalidateRect(shade.layer,nullptr,FALSE);
-        const auto place=[&](int id,RECT box) {
+        const bool resize=!previous || extra!=wasExtra;
+        constexpr UINT flags=SWP_NOZORDER|SWP_NOACTIVATE;
+        if (resize) {
+            RECT layout{0,0,324,extra?262:222};
+            MapDialogRect(dialog,&layout);
+            SetWindowPos(dialog,nullptr,0,0,layout.right,layout.bottom,flags|SWP_NOMOVE);
+        }
+        auto moves=BeginDeferWindowPos(5);
+        const auto place=[&](int id,RECT box,bool visible) {
             MapDialogRect(dialog,&box);
-            MoveWindow(GetDlgItem(dialog,id),box.left,box.top,box.right-box.left,box.bottom-box.top,FALSE);
+            moves=DeferWindowPos(moves,GetDlgItem(dialog,id),nullptr,box.left,box.top,box.right-box.left,
+                                 box.bottom-box.top,flags|(visible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
         };
-        const int y=extra?230:190;
-        place(ID_REMOTE_EXTRA,{21,202,bucket?303:237,213});
-        place(IDCANCEL,{140,y,202,y+20});
-        place(IDOK,{208,y,310,y+20});
-        for (int id=ID_REMOTE_FTP;id<=ID_REMOTE_S3;++id)
-            BufferedPaintStopAllAnimations(GetDlgItem(dialog,id));
-        RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        place(ID_REMOTE_EXTRA_LABEL,{16,183,308,195},extra);
+        place(ID_REMOTE_EXTRA,{21,202,bucket?303:237,213},extra);
+        place(ID_REMOTE_BROWSE,{250,197,310,218},ssh || tls);
+        if (resize) {
+            const int y=extra?230:190;
+            place(IDCANCEL,{140,y,202,y+20},true);
+            place(IDOK,{208,y,310,y+20},true);
+        }
+        EndDeferWindowPos(moves);
+        if (resize) {
+            clipFrame(dialog,dialog);
+            InvalidateRect(shade.layer,nullptr,FALSE);
+        }
+        RECT dirty{0,180,324,extra?262:222};
+        MapDialogRect(dialog,&dirty);
+        InvalidateRect(dialog,&dirty,FALSE);
     }
 
     void drawButton(const NMCUSTOMDRAW& draw) {
         const auto id=draw.hdr.idFrom;
         const auto button=draw.hdr.hwndFrom;
         const bool active=id==IDOK || SendMessageW(button,BM_GETCHECK,0,0)==BST_CHECKED;
-        const auto dc=draw.hdc;
         auto rect=draw.rc;
+        HDC buffer{};
+        const auto paint=BeginBufferedPaint(draw.hdc,&rect,BPBF_COMPATIBLEBITMAP,nullptr,&buffer);
+        const auto dc=paint?buffer:draw.hdc;
         fill(dc,rect,panel);
         SetBkMode(dc,TRANSPARENT);
         if (draw.uItemState&CDIS_SELECTED) InflateRect(&rect,-1,-1);
@@ -63,8 +93,9 @@ struct ConnectionDialog {
         if (draw.uItemState&CDIS_HOT) owner.glass(dc,rect,Material::Hover);
         if ((draw.uItemState&CDIS_FOCUS) && !(SendMessageW(button,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS))
             owner.glass(dc,rect,Material::Focus);
-        if (id==ID_QUERY_CLOSE) return label(dc,rect,L"\uE711",owner.symbolSmall,ink,DT_CENTER);
-        label(dc,rect,controlText(button),active?owner.strong:owner.font,active?white:ink,DT_CENTER);
+        if (id==ID_QUERY_CLOSE) label(dc,rect,L"\uE711",owner.symbolSmall,ink,DT_CENTER);
+        if (id!=ID_QUERY_CLOSE) label(dc,rect,controlText(button),active?owner.strong:owner.font,active?white:ink,DT_CENTER);
+        if (paint) EndBufferedPaint(paint,TRUE);
     }
 
     static RECT inputBox(HWND dialog,HWND edit) {
@@ -173,9 +204,13 @@ struct ConnectionDialog {
             SetDCBrushColor(dc,background);
             return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
         }
+        if (msg==WM_ERASEBKGND) return TRUE;
         if (msg==WM_PAINT || msg==WM_LBUTTONDOWN) {
             PAINTSTRUCT paint{};
-            const auto dc=msg==WM_PAINT?BeginPaint(dialog,&paint):nullptr;
+            const auto target=msg==WM_PAINT?BeginPaint(dialog,&paint):nullptr;
+            HDC buffer{};
+            const auto frame=target?BeginBufferedPaint(target,&paint.rcPaint,BPBF_COMPATIBLEBITMAP,nullptr,&buffer):nullptr;
+            const auto dc=frame?buffer:target;
             if (dc) fill(dc,paint.rcPaint,panel);
             const POINT point{SHORT(LOWORD(l)),SHORT(HIWORD(l))};
             for (int id:{ID_NAME,ID_REMOTE_URL,ID_REMOTE_USER,ID_REMOTE_SECRET,ID_REMOTE_EXTRA}) {
@@ -188,13 +223,15 @@ struct ConnectionDialog {
                 }
                 if (!dc && PtInRect(&box,point)) SetFocus(edit);
             }
+            if (frame) EndBufferedPaint(frame,TRUE);
             if (dc) EndPaint(dialog,&paint);
             return TRUE;
         }
         if (msg!=WM_COMMAND) return FALSE;
         const int id=LOWORD(w);
         if (HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS) {
-            const auto box=inputBox(dialog,reinterpret_cast<HWND>(l));
+            auto box=inputBox(dialog,reinterpret_cast<HWND>(l));
+            InflateRect(&box,2,2);
             InvalidateRect(dialog,&box,FALSE);
             return TRUE;
         }
@@ -209,8 +246,9 @@ struct ConnectionDialog {
             if (sheet->profile.protocol==Protocol::S3) sheet->profile.region=extra;
             if (sheet->profile.protocol==Protocol::Sftp) sheet->privateKey=extra;
             if (sheet->profile.protocol==Protocol::Ftps) sheet->certificate=extra;
+            const auto previous=sheet->profile.protocol;
             sheet->profile.protocol=protocol;
-            sheet->fields(dialog);
+            sheet->fields(dialog,previous);
         }
         if (id==ID_REMOTE_BROWSE) {
             wchar_t file[32768]{};

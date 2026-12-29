@@ -320,15 +320,59 @@ void FolderSizes::invalidate(const Path& path,bool removed) {
     }
 }
 
+void FolderSizes::invalidateBatch(const ChangedPaths& changes) {
+    if (changes.size()==1) return invalidate(*changes.begin());
+    vector<wstring> paths;
+    paths.reserve(changes.size());
+    for (const auto& path:changes) {
+        paths.push_back(path);
+        if (path.back()!=L'\\') paths.back()+=L'\\';
+    }
+    const auto less=[](const wstring& a,const wstring& b) {return _wcsicmp(a.c_str(),b.c_str())<0;};
+    const auto within=[](const wstring& path,const wstring& parent) {
+        return path.size()>=parent.size() && !_wcsnicmp(path.c_str(),parent.c_str(),parent.size());
+    };
+    std::sort(paths.begin(),paths.end(),less);
+    // Trailing separators keep each subtree contiguous, even beside names such as "foo-1".
+    size_t count=0;
+    for (size_t i=0;i<paths.size();++i) {
+        if (count && within(paths[i],paths[count-1])) continue;
+        if (count!=i) paths[count]=std::move(paths[i]);
+        ++count;
+    }
+    paths.resize(count);
+    wstring key;
+    const auto affected=[&](const Path& path) {
+        key=path.native();
+        if (key.back()!=L'\\') key+=L'\\';
+        const auto it=std::lower_bound(paths.begin(),paths.end(),key,less);
+        return (it!=paths.end() && within(*it,key)) || (it!=paths.begin() && within(key,*std::prev(it)));
+    };
+    std::lock_guard guard(lock);
+    for (const auto& request:batch)
+        for (auto& row:request.job->rows)
+            if (affected(row.path)) row.state=SizeState::Pending;
+    for (auto& [path,total]:totals)
+        if (affected(path)) total.measured=1;
+}
+
+void FolderSizes::measureCache() {
+    std::lock_guard guard(lock);
+    if (cacheState==CacheState::Clearing) return;
+    cacheState=CacheState::Measuring;
+    wake.notify_one();
+}
+
 void FolderSizes::clear() {
     std::lock_guard guard(lock);
+    if (!cacheWriter) return;
     for (auto& request:batch) request.job->cancelled=true;
     for (auto& request:requests) request.job->cancelled=true;
     requests.clear();
     totals.clear();
     indexed.reset();
     cacheBytes=0;
-    clearing=true;
+    cacheState=CacheState::Clearing;
     wake.notify_one();
 }
 
@@ -421,26 +465,42 @@ void FolderSizes::process(SizeTree* tree,HANDLE volume,DWORD serial,const Indexe
 void FolderSizes::run() {
     SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
     SizeTree tree;
+    const auto legacy=file.parent_path()/L"totals.bin";
     const auto updateBytes=[&] {
-        std::error_code error;
-        const auto size=std::filesystem::file_size(file,error);
-        diskBytes=error?0:size;
-        hasTree=!error;
+        bool readable=true;
+        const auto bytes=[&](const Path& path) -> Bytes {
+            std::error_code error;
+            const auto size=std::filesystem::file_size(path,error);
+            if (error && error!=std::errc::no_such_file_or_directory) readable=false;
+            return error?0:size;
+        };
+        const auto treeBytes=bytes(file);
+        hasTree=treeBytes!=0;
+        diskBytes=treeBytes+bytes(legacy);
+        return readable;
     };
     updateBytes();
     std::unique_lock guard(lock);
     for (;;) {
-        wake.wait(guard,[&]{return stopping || clearing || (!requests.empty() && !transfers);});
-        if (clearing) {
-            clearing=false;
+        wake.wait(guard,[&] {
+            return stopping || cacheState==CacheState::Clearing || cacheState==CacheState::Measuring ||
+                   (!requests.empty() && !transfers);
+        });
+        const auto action=cacheState.load();
+        if (action==CacheState::Clearing || action==CacheState::Measuring) {
             guard.unlock();
-            tree.close();
-            if (cacheWriter) {
-                DeleteFileW(file.c_str());
-                DeleteFileW((file.parent_path()/L"totals.bin").c_str());
+            bool ok=true;
+            if (action==CacheState::Clearing) {
+                tree.close();
+                for (const auto& path:{file,legacy}) {
+                    if (DeleteFileW(path.c_str())) continue;
+                    const auto error=GetLastError();
+                    if (error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND) ok=false;
+                }
             }
-            updateBytes();
+            const bool readable=updateBytes();
             guard.lock();
+            if (cacheState==action) cacheState=ok && readable?CacheState::Ready:CacheState::Failed;
             continue;
         }
         if (stopping) break;

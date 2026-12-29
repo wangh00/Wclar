@@ -6,6 +6,7 @@ inline COLORREF line=RGB(228,228,228),panel=RGB(247,247,247),pale=RGB(238,238,23
 inline COLORREF accent=RGB(10,10,10);
 inline bool night=false;
 void applyTheme(int mode);
+COLORREF mixColor(COLORREF a,COLORREF b,float amount);
 void tagDot(HDC dc,int x,int y,int diameter,int color);
 HICON monochromeIcon(HICON source);
 enum class Material { Glass, Active, Primary, Hover, Input, Focus, Selection, Panel, Card, MenuHighlight, Frame };

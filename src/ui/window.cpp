@@ -29,7 +29,7 @@ LRESULT CALLBACK addressProcedure(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR 
     if (msg==WM_SETFOCUS) window.prepareAddress(side);
     if (msg==WM_SETFOCUS || msg==WM_KILLFOCUS) {
         pane.hotCrumb=-1;
-        InvalidateRect(edit,nullptr,TRUE);
+        InvalidateRect(edit,nullptr,msg==WM_SETFOCUS);
     }
     if (msg==WM_XBUTTONUP) {
         window.focus(side);
@@ -78,9 +78,12 @@ LRESULT CALLBACK addressProcedure(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR 
     }
     if (msg!=WM_PAINT && msg!=WM_PRINTCLIENT) return DefSubclassProc(edit,msg,w,l);
     PAINTSTRUCT paint{};
-    const auto dc=msg==WM_PAINT?BeginPaint(edit,&paint):reinterpret_cast<HDC>(w);
+    const auto target=msg==WM_PAINT?BeginPaint(edit,&paint):reinterpret_cast<HDC>(w);
     RECT box;
     GetClientRect(edit,&box);
+    HDC buffer{};
+    const auto frame=msg==WM_PAINT?BeginBufferedPaint(target,&box,BPBF_COMPATIBLEBITMAP,nullptr,&buffer):nullptr;
+    const auto dc=frame?buffer:target;
     const int saved=SaveDC(dc);
     SetBkMode(dc,TRANSPARENT);
     fill(dc,box,white);
@@ -115,6 +118,7 @@ LRESULT CALLBACK addressProcedure(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR 
         x+=gap;
     }
     RestoreDC(dc,saved);
+    if (frame) EndBufferedPaint(frame,TRUE);
     if (msg==WM_PAINT) EndPaint(edit,&paint);
     return 0;
 }
@@ -249,7 +253,7 @@ void Window::updateLanguage() {
 }
 
 void Window::setFonts() {
-    for (auto handle : {font, strong, icons, captionFont, mono, titleFont, symbolSmall}) DeleteObject(handle);
+    for (auto handle : {font, strong, icons, captionFont, mono, titleFont, symbolSmall,spaceFont}) DeleteObject(handle);
     const auto make = [&](int size, int weight, LPCWSTR family) {
         return CreateFontW(-px(size), 0,0,0, weight, FALSE,FALSE,FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, family);
@@ -272,6 +276,7 @@ void Window::setFonts() {
     icons = make(16, FW_NORMAL, L"Segoe MDL2 Assets");
     mono = make(14, FW_NORMAL, L"Consolas");
     titleFont=make(19,FW_BOLD,family);
+    spaceFont=make(30,FW_SEMIBOLD,family);
     symbolSmall=make(12,FW_NORMAL,L"Segoe MDL2 Assets");
     resetIcons();
     for (auto& p : panes) {
@@ -298,7 +303,7 @@ Window::~Window() {
         if (p.scan) p.scan->cancel();
         p.stopIndex();
     }
-    for (auto handle : {font, strong, icons, captionFont, mono, titleFont, symbolSmall}) DeleteObject(handle);
+    for (auto handle : {font, strong, icons, captionFont, mono, titleFont, symbolSmall,spaceFont}) DeleteObject(handle);
     ImageList_Destroy(images);
 }
 
@@ -309,7 +314,7 @@ void Window::prepareAddress(int side) {
     SHAutoComplete(p.address,SHACF_FILESYSTEM|SHACF_AUTOSUGGEST_FORCE_ON|SHACF_AUTOAPPEND_FORCE_ON);
 }
 
-void Window::layout() {
+void Window::layout(Layout reason) {
     RECT r;
     GetClientRect(hwnd, &r);
     const int width = r.right, height = r.bottom;
@@ -334,6 +339,11 @@ void Window::layout() {
     const int left = fullscreen || (dual && width < px(preview ? 1110 : 930)) ? 0 : px(196);
     const int previewSize=std::clamp(px(previewWidth),px(210),std::max(px(210),width-left-px(dual?640:360)));
     const int right=width-int(previewSize*previewPart+.5f);
+    const bool transitioning=previewMotion.duration || taskMotion.duration;
+    const bool animationFrame=reason==Layout::Animation;
+    if (animationFrame && transitioning && right==content.right && end==content.bottom &&
+        (previewMotion.duration || (IsWindowVisible(pane().address) && IsWindowVisible(pane().filter)))) return;
+    const bool sameSidebar=left==sidebar.right;
     sidebar = {0,0,left,height};
     if (!left && sidebarFocus) focus(active);
     content = {left,px(56),right,end};
@@ -418,22 +428,15 @@ void Window::layout() {
             SendMessageW(p.list,WM_SETREDRAW,TRUE,0);
         }
     }
-    if (previewMotion.duration || taskMotion.duration) {
-        for (int i=0;i<=int(dual);++i) {
-            const auto list=panes[i].list;
-            RECT client,box;
-            GetClientRect(list,&client);
-            GetWindowRect(list,&box);
-            const auto dc=GetWindowDC(list);
-            fill(dc,{client.right,0,box.right-box.left,box.bottom-box.top},white);
-            fill(dc,{0,client.bottom,client.right,box.bottom-box.top},white);
-            ReleaseDC(list,dc);
-        }
-    }
     EndDeferWindowPos(changes);
-    if (previewMotion.duration || taskMotion.duration) {
-        const RECT dirty{sidebar.right,px(56),width,height};
-        RedrawWindow(hwnd,&dirty,nullptr,RDW_ALLCHILDREN|RDW_INVALIDATE);
+    if (reason==Layout::Filter && !transitioning) {
+        const RECT dirty{content.left,px(100),content.right,content.bottom};
+        RedrawWindow(hwnd,&dirty,nullptr,RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_FRAME);
+        return;
+    }
+    if ((transitioning || animationFrame) && sameSidebar) {
+        const RECT dirty{sidebar.right,animationFrame && transitioning?px(56):0,width,height};
+        RedrawWindow(hwnd,&dirty,nullptr,RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_FRAME);
         return;
     }
     RedrawWindow(hwnd,nullptr,nullptr,RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_ERASE|RDW_FRAME);
@@ -820,7 +823,7 @@ void Window::paint(HDC dc) {
         glass(dc,infoPane?second:first,Material::Active);
         label(dc,first,tr(Text::Preview),captionFont,infoPane?muted:ink,DT_CENTER);
         label(dc,second,tr(Text::Details),captionFont,infoPane?ink:muted,DT_CENTER);
-        hits.push_back({infoPane?first:second,InfoPane,active,0,true});
+        hits.push_back({infoPane?first:second,SelectPreviewTab,active,!infoPane,preview});
         button(dc,{r.right-px(40),r.top+px(7),r.right-px(8),px(93)},Preview,active,0,L"\uE711",L"");
         label(dc,{r.left+px(18),px(100),r.right-px(14),px(133)},previewName,font,ink);
         label(dc,{r.left+px(18),px(133),r.right-px(12),px(157)},previewInfo,captionFont,muted);
@@ -928,6 +931,7 @@ void Window::paint(HDC dc) {
             if (job.action==CompressZip) taskTitle=tr(Text::Compressing)+job.target.wstring();
             if (job.action==PermanentDelete) taskTitle=tr(Text::DeleteForever);
             if (job.action==Restore) taskTitle=tr(Text::RestoreItems);
+            if (job.action==Rename) taskTitle=tr(Text::Rename);
             if (job.action==Shortcut) taskTitle=tr(Text::CreateShortcut);
             if (job.action==Extract) taskTitle=tr(Text::Extracting)+job.target.wstring();
         }
@@ -935,7 +939,7 @@ void Window::paint(HDC dc) {
         const bool stream=transfer && (jobs.front().action==Copy || jobs.front().action==Cut);
         const bool archive=transfer && (jobs.front().action==CompressZip || jobs.front().action==Extract);
         const bool deleting=transfer && (jobs.front().action==Recycle || jobs.front().action==PermanentDelete);
-        if (stream || archive || deleting) {
+        if (stream || archive || deleting || (transfer && jobs.front().localRename())) {
             {
                 std::lock_guard guard(transfer->progressLock);
                 const auto& primary=jobs.front();
@@ -948,7 +952,7 @@ void Window::paint(HDC dc) {
             const bool enabled=!transfer->cancelled;
             button(dc,{right-px(90),y,right,y+px(34)},CancelJob,active,int(jobs.front().number),L"\uE71A",tr(Text::Cancel),false,enabled);
             right-=px(92);
-            const bool canPause=jobs.front().started && (stream || deleting);
+            const bool canPause=jobs.front().started && (stream || deleting || jobs.front().localRename());
             if (canPause) button(dc,{right-px(100),y,right,y+px(34)},PauseJob,active,int(jobs.front().number),paused?L"\uE768":L"\uE769",
                    tr(paused?Text::ResumeJob:Text::PauseJob),paused,enabled);
             if (canPause) right-=px(106);
@@ -1082,6 +1086,36 @@ void Window::setMotion() {
     animate=motionLevel && enabled;
     if (!animate && ticking) tick();
     if (!animate && previousList.dc) endListMotion();
+}
+
+void Window::refreshReadyRow(int side,int row,const Path& path,bool grid) {
+    auto& p=panes[side];
+    if (p.scrolling || grid!=bool(p.gridSide) || !IsWindowVisible(p.list)) return;
+    if (!grid && !(p.current().columns&lazyColumns)) return;
+    if (size_t(row)>=p.visible.size() || !p.visible[row]->folder) return;
+    RECT item,client;
+    GetClientRect(p.list,&client);
+    if (!ListView_GetItemRect(p.list,row,&item,grid?LVIR_ICON:LVIR_BOUNDS)) return;
+    if (grid) {
+        const int center=(item.left+item.right)/2;
+        const int half=LOWORD(ListView_GetItemSpacing(p.list,FALSE))/2;
+        item.left=center-half;
+        item.right=center+half;
+        item.bottom=item.top+p.gridSide+px(8);
+    }
+    if (!IntersectRect(&item,&item,&client) || _wcsicmp(p.visible[row]->path().c_str(),path.c_str())) return;
+    if (enteringList==p.list) clearListFrame();
+    InvalidateRect(p.list,&item,FALSE);
+}
+
+void Window::refreshSelection() {
+    RECT status;
+    GetClientRect(hwnd,&status);
+    status.left=sidebar.right;
+    status.top=status.bottom-px(32);
+    InvalidateRect(hwnd,&status,FALSE);
+    const RECT actions{sidebar.right,px(6),std::min(status.right,sidebar.right+px(500)),px(50)};
+    InvalidateRect(hwnd,&actions,FALSE);
 }
 
 void Window::switchPane(int side) {
@@ -1461,6 +1495,7 @@ void Window::followPane() {
 }
 
 void Window::swapPanes() {
+    resetTabInteraction();
     networkRequest.reset();
     endListMotion();
     for (auto& p:panes) {
@@ -1494,6 +1529,7 @@ void Window::openTab(Path path) {
 }
 
 void Window::selectTab(int index,bool created) {
+    if (created) resetTabInteraction();
     if (pane().tabs[index].suspended) return showError(hwnd,tr(Text::OfflineVolume));
     networkRequest.reset();
     if (pane().index==index && pane().scan) return focus(active);
@@ -1519,6 +1555,7 @@ void Window::selectTab(int index,bool created) {
 }
 
 void Window::toggleDual() {
+    resetTabInteraction();
     paired=false;
     if (dual) {
         if (networkRequest && networkRequest->side==1) networkRequest.reset();
@@ -1591,24 +1628,25 @@ LRESULT Window::notify(NMHDR* header) {
         case 4: value=entry.folder->wstring(); break;
         case 5:
             if (p.snapshotOnly) value=formatTime(entry.created);
-            if (!p.snapshotOnly && p.columns[5]) value=metadataCell(p,entry,5);
+            if (!p.snapshotOnly && p.columns[5]) value=metadataCell(p,item.iItem,5);
             break;
         case 6: value=attributeText(entry.attributes); break;
         default:
-            if (!p.snapshotOnly && unsigned(item.iSubItem)<columnCount && p.columns[item.iSubItem]) value=metadataCell(p,entry,item.iSubItem);
+            if (!p.snapshotOnly && unsigned(item.iSubItem)<columnCount && p.columns[item.iSubItem]) value=metadataCell(p,item.iItem,item.iSubItem);
             break;
         }
         lstrcpynW(item.pszText,value.c_str(),item.cchTextMax);
         return 0;
     }
     case NM_SETFOCUS: {
+        if (sidebarFocus) InvalidateRect(hwnd,&sidebar,FALSE);
         sidebarFocus=false;
         revealTree.clear();
         const bool changed=side!=active;
         switchPane(side);
         SetWindowTextW(hwnd,(tab().path.wstring()+L"  —  Wclar").c_str());
-        if (changed || !detail) schedulePreview();
-        break;
+        if (preview && (changed || !detail)) schedulePreview();
+        return 0;
     }
     case LVN_ENDSCROLL:
         p.restoringResults=false;
@@ -1617,7 +1655,7 @@ LRESULT Window::notify(NMHDR* header) {
             p.sortCursor=0;
         }
         scheduleSizes(side);
-        break;
+        return 0;
     case LVN_COLUMNCLICK: {
         focus(side);
         const int columnIndex=reinterpret_cast<NMLISTVIEW*>(header)->iSubItem;
@@ -1647,6 +1685,10 @@ LRESULT Window::notify(NMHDR* header) {
         break;
     case LVN_ODSTATECHANGED:
     case LVN_ITEMCHANGED:
+        if (header->code==LVN_ITEMCHANGED) {
+            const auto& change=*reinterpret_cast<NMLISTVIEW*>(header);
+            if (!((change.uOldState^change.uNewState)&LVIS_SELECTED)) return 0;
+        }
         p.restoringResults=false;
         if (!p.groupRows.empty()) {
             p.rebuilding=true;
@@ -1663,8 +1705,11 @@ LRESULT Window::notify(NMHDR* header) {
         }
         p.countSelection(true);
         if (sizeMode<=SizeMode::Automatic && ListView_GetSelectedCount(p.list)) SetTimer(hwnd,110+side,60,nullptr);
-        if (active==side) schedulePreview();
-        break;
+        if (active==side) {
+            refreshSelection();
+            if (preview) schedulePreview();
+        }
+        return 0;
     case NM_RCLICK: {
         focus(side);
         POINT pt=reinterpret_cast<NMITEMACTIVATE*>(header)->ptAction;
@@ -1689,6 +1734,23 @@ LRESULT Window::notify(NMHDR* header) {
 
 LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
     if (popupMenu && menuMessage(msg,w,l)) return 0;
+    const auto refreshGlow=[&](POINT point) {
+        if (point.x<0 || point.y<0) return;
+        const int reach=px(126);
+        const RECT dirty{point.x-reach,point.y-reach,point.x+reach,point.y+reach};
+        InvalidateRect(hwnd,&dirty,FALSE);
+    };
+    const auto refreshFrameButtons=[&] {
+        RECT box;
+        GetClientRect(hwnd,&box);
+        box.left=box.right-px(134);
+        box.bottom=px(54);
+        InvalidateRect(hwnd,&box,FALSE);
+    };
+    const auto renaming=[&](Pane& p) {
+        return !jobs.empty() && jobs.front().started && jobs.front().localRename() && !p.loading &&
+               p.current().path==jobs.front().sources.front().parent_path();
+    };
     const POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
     switch (msg) {
     case WM_ERASEBKGND: return 1;
@@ -1821,21 +1883,22 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             frameHover=next;
             TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE|TME_NONCLIENT,hwnd,0};
             TrackMouseEvent(&track);
-            InvalidateRect(hwnd,nullptr,FALSE);
+            refreshFrameButtons();
         }
         if (next) return 0;
         break;
     }
     case WM_NCMOUSELEAVE:
+        if (!frameHover) return 0;
         frameHover=0;
-        InvalidateRect(hwnd,nullptr,FALSE);
+        refreshFrameButtons();
         return 0;
     case WM_NCLBUTTONDBLCLK:
     case WM_NCLBUTTONDOWN:
         if (w!=HTMINBUTTON && w!=HTMAXBUTTON && w!=HTCLOSE) break;
         framePressed=frameHover=int(w);
         SetCapture(hwnd);
-        InvalidateRect(hwnd,nullptr,FALSE);
+        refreshFrameButtons();
         return 0;
     case WM_NCLBUTTONUP:
         if (w==HTMINBUTTON || w==HTMAXBUTTON || w==HTCLOSE) return 0;
@@ -1981,6 +2044,12 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_LBUTTONDOWN:
+        if (tool==Tool::Space && spaceAddress && GetFocus()==spaceAddress) SetFocus(results);
+        if (tool==Tool::Space && PtInRect(&spacePlot,pt)) {
+            const int row=spaceAt(pt);
+            if (row>=0) selectSpace(row);
+            return 0;
+        }
         if (sidebarFocus || cardCursor>=0) {
             sidebarFocus=false;
             cardCursor=-1;
@@ -2043,7 +2112,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         if (framePressed) {
             const int next=frameButton(pt);
-            if (frameHover!=next) InvalidateRect(hwnd,nullptr,FALSE);
+            if (frameHover!=next) refreshFrameButtons();
             frameHover=next;
             return 0;
         }
@@ -2078,18 +2147,26 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             return 0;
         }
         if (tool==Tool::Computer || pt.y<px(150) || pt.x<sidebar.right || pointer.y<px(150) || pointer.x<sidebar.right) {
-            const int reach=px(126);
-            RECT dirty{std::min(pt.x,pointer.x)-reach,std::min(pt.y,pointer.y)-reach,
-                       std::max(pt.x,pointer.x)+reach,std::max(pt.y,pointer.y)+reach};
-            InvalidateRect(hwnd,&dirty,FALSE);
+            refreshGlow(pointer);
+            refreshGlow(pt);
         }
         pointer=pt;
+        if (tool==Tool::Space) {
+            const int row=spaceAt(pt);
+            trackSpace(row);
+            if (row>=0) {
+                SetCursor(LoadCursorW(nullptr,IDC_HAND));
+                TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
+                TrackMouseEvent(&track);
+            }
+        }
         int next=-1;
         for (int i=0; i<int(hits.size()); ++i)
             if (PtInRect(&hits[i].rect,pt) && hits[i].enabled) {next=i; break;}
         if (next>=0) {
             const auto cmd=hits[next].command;
-            SetCursor(LoadCursorW(nullptr,cmd==Splitter || cmd==PreviewSplitter?IDC_SIZEWE:IDC_HAND));
+            const bool editPath=cmd==SpaceCrumb && !hits[next].index;
+            SetCursor(LoadCursorW(nullptr,editPath?IDC_IBEAM:cmd==Splitter || cmd==PreviewSplitter?IDC_SIZEWE:IDC_HAND));
         }
         if (next!=hover) {
             if (size_t(previousHover)<hits.size()) InvalidateRect(hwnd,&hits[previousHover].rect,FALSE);
@@ -2105,12 +2182,15 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        if (tool==Tool::Space) trackSpace(-1);
+        refreshGlow(pointer);
         pointer={-1000,-1000};
+        for (int index:{previousHover,hover})
+            if (size_t(index)<hits.size()) InvalidateRect(hwnd,&hits[index].rect,FALSE);
         previousHover=hover;
         hover=-1;
-        play(hoverMotion,115);
+        if (previousHover>=0) play(hoverMotion,115);
         hint(ShowTool);
-        InvalidateRect(hwnd,nullptr,FALSE);
         return 0;
     case WM_LBUTTONUP:
         if (framePressed) {
@@ -2129,8 +2209,10 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_CAPTURECHANGED:
         moving=false;
+        dragIndex=dragTarget=dragPrevious=-1;
+        if (framePressed || frameHover) refreshFrameButtons();
+        if (drag) InvalidateRect(hwnd,nullptr,FALSE);
         framePressed=frameHover=drag=0;
-        InvalidateRect(hwnd,nullptr,FALSE);
         return 0;
     case WM_MOUSEHWHEEL:
     case WM_MOUSEWHEEL: {
@@ -2167,33 +2249,50 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         }
         const bool inTree=PtInRect(&sidebar,cursor);
         if (!inTree && tool!=Tool::Computer) break;
-        if (!inTree) cardCursor=-1;
         auto& offset=inTree?scroll:computerScroll;
         const int origin=scrollMotion.duration && scrollTree==inTree?scrollTo:offset;
+        const int target=std::clamp(origin-MulDiv(GET_WHEEL_DELTA_WPARAM(w),px(54),WHEEL_DELTA),0,inTree?maxScroll:computerMaxScroll);
+        if (target==origin) return 0;
+        if (!inTree) cardCursor=-1;
         scrollTree=inTree;
         scrollFrom=offset;
-        scrollTo=std::clamp(origin-MulDiv(GET_WHEEL_DELTA_WPARAM(w),px(54),WHEEL_DELTA),0,inTree?maxScroll:computerMaxScroll);
+        scrollTo=target;
         play(scrollMotion,abs(GET_WHEEL_DELTA_WPARAM(w))<WHEEL_DELTA?65:145);
         if (!animate) offset=scrollTo;
         previousHover=hover=-1;
         hint(ShowTool);
-        InvalidateRect(hwnd,nullptr,FALSE);
+        InvalidateRect(hwnd,inTree?&sidebar:&content,FALSE);
         return 0;
     }
     case WM_COMMAND: {
+        if (HIWORD(w)==EN_KILLFOCUS && reinterpret_cast<HWND>(l)==spaceAddress) {
+            ShowWindow(spaceAddress,SW_HIDE);
+            InvalidateRect(hwnd,&spacePathBox,FALSE);
+            return 0;
+        }
         const int id=LOWORD(w);
         if (syncing || id<210 || id>221) break;
         const int side=id%10;
         auto& p=panes[side];
+        if (HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS) {
+            auto field=id>=220?p.filterBox:p.addressBox;
+            InflateRect(&field,px(4),px(4));
+            InvalidateRect(hwnd,&field,FALSE);
+        }
         if (HIWORD(w)==EN_SETFOCUS) {
+            if (sidebarFocus) InvalidateRect(hwnd,&sidebar,FALSE);
             sidebarFocus=false;
             revealTree.clear();
             if (previewMotion.duration) ShowWindow(reinterpret_cast<HWND>(l),SW_SHOWNA);
             play(focusMotion,150);
+            const bool changed=side!=active;
             switchPane(side);
-            schedulePreview();
+            if (changed && preview) schedulePreview();
         }
-        if (HIWORD(w)==EN_CHANGE && id>=220) p.current().suspended.reset();
+        if (HIWORD(w)==EN_CHANGE && id>=220) {
+            p.current().suspended.reset();
+            InvalidateRect(hwnd,&p.filterBox,FALSE);
+        }
         if (HIWORD(w)==EN_CHANGE && id>=220 && p.current().fast) {
             auto& current=p.current();
             current.expression=controlText(p.filter);
@@ -2207,13 +2306,13 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             ShowWindow(p.empty,SW_HIDE);
             queryIndex(side);
             if (preview) schedulePreview();
-            if (hadSelection || preview || !p.loading) InvalidateRect(hwnd,nullptr,FALSE);
+            if (hadSelection || preview || !p.loading) refreshSelection();
             return 0;
         }
         if (HIWORD(w)==EN_CHANGE && id>=220) {
             p.remember();
             p.current().filter=controlText(p.filter);
-            if (p.searchBar!=p.current().canSaveSearch() && !isRemote(p.current().path)) layout();
+            if (p.searchBar!=p.current().canSaveSearch() && !isRemote(p.current().path)) layout(Layout::Filter);
             p.current().top.clear();
             if (p.current().recursive && (p.limited || p.loading || !p.scan->criteria.filter.empty())) {
                 p.current().resultLimit=searchPage;
@@ -2223,16 +2322,17 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
                 SetWindowTextW(p.empty,!p.current().filter.empty() || p.current().recursive ? tr(Text::NoMatch) : tr(Text::EmptyFolder));
             p.rebuild(true);
             scheduleSizes(side);
-            schedulePreview();
+            refreshSelection();
+            if (preview) schedulePreview();
         }
-        InvalidateRect(hwnd,nullptr,FALSE);
         return 0;
     }
     case WM_NOTIFY: return notify(reinterpret_cast<NMHDR*>(l));
     case DirectoryReady:
         if (panes[w].scan) {
             auto& p=panes[w];
-            if (ListView_GetEditControl(p.list)) {
+            // Intermediate rename notifications can remove selected rows before their new names arrive.
+            if (ListView_GetEditControl(p.list) || renaming(p)) {
                 SetTimer(hwnd,95+w,100,nullptr);
                 return 0;
             }
@@ -2486,8 +2586,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         if (w==74) {
             metadataUpdate=0;
             KillTimer(hwnd,w);
-            for (auto& p:panes)
-                if (!p.gridSide && (p.current().columns&lazyColumns)) InvalidateRect(p.list,nullptr,FALSE);
+            refreshMetadata();
             return 0;
         }
         if (w==72) {pollShell();return 0;}
@@ -2504,8 +2603,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         if (w==69) {
             KillTimer(hwnd,w);
             gridUpdate=0;
-            clearListFrame();
-            for (auto& p:panes) if (p.gridSide && !p.scrolling) InvalidateRect(p.list,nullptr,FALSE);
+            refreshTiles();
             return 0;
         }
         if (w==68 && transfer) {
@@ -2568,8 +2666,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             invalidateIcons(overflow?nullptr:&changes);
             const bool wholeFolder=overflow || changes.size()>32;
             if (wholeFolder) folderSizes.invalidate(p.current().path);
-            if (!wholeFolder)
-                for (const auto& path:changes) folderSizes.invalidate(path);
+            if (!wholeFolder) folderSizes.invalidateBatch(changes);
             if (p.sizing && !p.manualSize && !p.sizing->checked.load()) p.sizing->cancelled=true;
             p.sortCursor=0;
             p.countSelection(true);
@@ -2682,8 +2779,15 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
                 KillTimer(hwnd,30);
                 scanning=false;
                 displayRows();
+                return 0;
             }
-            InvalidateRect(hwnd,nullptr,FALSE);
+            const auto scanned=report->scanned.load();
+            const auto checked=report->checked.load();
+            if (scanned==displayedScanned && checked==displayedChecked) return 0;
+            displayedScanned=scanned;
+            displayedChecked=checked;
+            const RECT status{content.left,reportY-px(54),content.right,reportY};
+            InvalidateRect(hwnd,&status,FALSE);
             return 0;
         }
         if (w==31) {
@@ -2694,7 +2798,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         if (editing) return 0;
         KillTimer(hwnd,w);
         if (w==20 && preview) showPreview();
-        if ((w==10 || w==11) && tool==Tool::Browse) refresh(int(w)-10);
+        if ((w==10 || w==11) && tool==Tool::Browse && !renaming(panes[w-10])) refresh(int(w)-10);
         return 0;
     case PreviewReady:
         if (detail) {
@@ -2705,10 +2809,9 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             SendMessageW(previewText,WM_SETFONT,reinterpret_cast<WPARAM>(infoPane?font:mono),FALSE);
             updatePreviewText();
             ShowWindow(previewText,detail->pixels.empty() && !detail->media?SW_SHOWNA:SW_HIDE);
-            InvalidateRect(hwnd,nullptr,FALSE);
+            InvalidateRect(hwnd,&previewRect,FALSE);
         }
         return 0;
-    case TransferProgress: InvalidateRect(hwnd,nullptr,FALSE); return 0;
     case PlanReady:
         for (auto window:liveWindows) window->runNext();
         return 0;

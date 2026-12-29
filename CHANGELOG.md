@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.0.9
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.9/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Navigate disk usage faster.** Switch drives with Alt+Down, enter a path with Ctrl+L, or click a parent folder in the address bar. Wide windows let you switch between the map and the list.
+- **Run batch renames in the background.** Preview new names while you edit the rules, then track progress, pause or cancel the rename in the task panel.
+- **Protect edited files when undoing a copy.** Wclar checks whether a copied file has changed before removing it.
+- **Combine file size filters.** Search now applies all size conditions together, regardless of order. Conflicting conditions return no matches.
+- **Manage the folder size cache.** Settings shows how much disk space the cache uses and lets you retry if clearing it fails.
+- **Switch views with less flicker.** Reduced redraws in settings and file lists. Switching from Details back to Preview keeps the panel open and adjusts its height.
+- **Improved stability when dragging tabs and disconnecting drives.** Closing a tab stops the drag. Disconnecting a drive closes its skipped-items dialog. Open windows also handle changes to saved rules, searches and workspaces more reliably.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **空间分析支持直接切换路径**。按 Alt+↓ 切换盘符，按 Ctrl+L 输入路径，也可以点击地址栏中的上级目录。窗口较宽时可在地图和列表之间切换。
+- **批量重命名改为后台执行**。编辑规则时可预览新文件名，执行后可在任务面板查看进度、暂停或取消。
+- **撤销复制时保护已修改的文件**。移除副本前会检查文件是否发生变化。
+- **修复组合大小条件的搜索结果**。多个文件大小条件会同时生效，不受输入顺序影响。条件冲突时返回空结果。
+- **查看和清理文件夹大小缓存**。设置中可查看缓存占用的磁盘空间，清理失败后可直接重试。
+- **减少设置页和文件列表的闪烁**。从「详细信息」切回「预览」时，面板保持打开，内容高度随标签切换自动调整。
+- **修复拖动标签和移除磁盘时的崩溃风险**。关闭标签时会结束拖动，断开磁盘时会关闭对应的「已跳过项目」弹窗。修复了多个窗口同时修改规则、搜索记录和工作区时可能出现的错误。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.0.8
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.8/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

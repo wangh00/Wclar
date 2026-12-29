@@ -17,7 +17,18 @@ void Pane::countSelection(bool restart) {
         counted=0;
         missingSizes=measurableSizes=0;
         KillTimer(owner,timer);
-        if (ListView_GetSelectedCount(list)) SetTimer(owner,timer,16,nullptr);
+        const int count=ListView_GetSelectedCount(list);
+        if (!count) return;
+        if (count==1) {
+            const int row=ListView_GetNextItem(list,-1,LVNI_SELECTED);
+            if (!visible[row]->directory()) {
+                lastCounted=row;
+                counted=1;
+                selectionBytes=visible[row]->size;
+                return;
+            }
+        }
+        SetTimer(owner,timer,16,nullptr);
         return;
     }
     const auto& window=*reinterpret_cast<Window*>(GetWindowLongPtrW(owner,GWLP_USERDATA));
@@ -43,6 +54,7 @@ void Pane::countSelection(bool restart) {
     KillTimer(owner,timer);
     RECT status{};
     GetClientRect(owner,&status);
+    status.left=window.sidebar.right;
     status.top=status.bottom-window.px(32);
     InvalidateRect(owner,&status,FALSE);
 }

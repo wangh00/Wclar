@@ -7,11 +7,14 @@
 #include <dlgs.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <uxtheme.h>
+#include <optional>
 
 namespace {
 constexpr int presets[]{0,1,7,30};
 constexpr int fields[]{ID_NAME,ID_TYPES,ID_MIN,ID_MAX,ID_DAYS,ID_QUERY_CONTENT};
 constexpr Text regions[]{Text::SideBar,Text::TopBar,Text::MainArea};
+constexpr Text levels[]{Text::OffSizes,Text::MotionLow,Text::MotionNormal};
 constexpr LPCWSTR developerFolders[]{L"node_modules",L".git",L"__pycache__",L".pnpm-store",L".cache",L"target"};
 
 wstring skipReason(const SkippedPath& item) {
@@ -46,6 +49,7 @@ struct SkipList {
     vector<size_t> rows,targets;
     std::shared_ptr<Analysis> retry;
     wstring status;
+    RECT statusBox{};
 
     ~SkipList() {
         if (retry) retry->cancelled=true;
@@ -74,7 +78,7 @@ struct SkipList {
         if (selected>1) status=tr(Text::Selected)+to_wstring(selected)+tr(Text::Items);
         if (selected==1 && !item->error) status=tr(Text::SkipLinkHint);
         if (selected==1 && item->error && !retryable(*item)) status=tr(Text::SkipFullHint);
-        InvalidateRect(dialog,nullptr,FALSE);
+        InvalidateRect(dialog,&statusBox,FALSE);
     }
 
     void refresh(bool reset) {
@@ -98,6 +102,8 @@ struct SkipList {
         SetDlgItemTextW(dialog,ID_SKIP_ERRORS,(tr(Text::Unreadable)+wstring(L"  ")+to_wstring(job.skipped-job.links)).c_str());
         SetDlgItemTextW(dialog,ID_SKIP_LINKS,(tr(Text::SkipLinks)+wstring(L"  ")+to_wstring(job.links)).c_str());
         changed();
+        const RECT limit{owner.px(400),owner.px(14),owner.px(649),owner.px(49)};
+        InvalidateRect(dialog,&limit,FALSE);
     }
 
     void copy() {
@@ -106,7 +112,7 @@ struct SkipList {
             paths.push_back(owner.report->details.items[rows[i]]->path);
         if (paths.empty() || !clipboard(dialog,CopyPath,paths)) return;
         status=tr(Text::SkipCopied)+wstring(L"  ·  ")+to_wstring(paths.size());
-        InvalidateRect(dialog,nullptr,FALSE);
+        InvalidateRect(dialog,&statusBox,FALSE);
     }
 
     void startRetry() {
@@ -130,7 +136,7 @@ struct SkipList {
 
     void tick() {
         if (retry && !retry->ready) {
-            InvalidateRect(dialog,nullptr,FALSE);
+            InvalidateRect(dialog,&statusBox,FALSE);
             return;
         }
         if (retry) {
@@ -244,10 +250,20 @@ struct DialogPanel {
     static constexpr Text pages[]{Text::GeneralPage,Text::StylePage,Text::FilesPage,Text::FolderSizes,
                                   Text::Search,Text::BrowseNetwork,Text::KeysPage,Text::Updates,Text::AboutPage};
     static constexpr Command actions[]{Fast,Search,SearchHelp,RemoteConnections,NetworkPlaces,MapDrive};
+    static constexpr int languages[]{ID_SYSTEM,ID_SIMPLIFIED,ID_TRADITIONAL,ID_ENGLISH};
+    static constexpr int railStep=45,languageStep=44,sizeStep=40,updateStep=33;
     int page=ID_GENERAL_PAGE;
     int inset=0;
     int commandRow=0;
     bool styleChanged=false;
+    static constexpr int sliderTop(int index) { return 194+index*34; }
+    static constexpr int themeWidth=129,motionWidth=86;
+    Transition styleMotion;
+    ListSnapshot cleanPanel,controlBuffer;
+    ListSnapshot previousTheme;
+    BYTE themeOpacity=0,pageOpacity=0;
+    int movingGroup=0;
+    float previousChoice=0;
     struct IndexWork {
         IndexUsage usage;
         std::atomic_bool ready=false;
@@ -258,6 +274,7 @@ struct DialogPanel {
     DialogShade shade;
     HDC background{};
     HBITMAP bitmap{};
+    HICON aboutIcon{},updateIcon{};
     RECT frame{};
     RECT inputs[std::size(fields)]{};
     double start=0;
@@ -266,6 +283,8 @@ struct DialogPanel {
     LPCWSTR error=nullptr;
 
     ~DialogPanel() {
+        if (aboutIcon) DestroyIcon(aboutIcon);
+        if (updateIcon) DestroyIcon(updateIcon);
         DeleteDC(background);
         DeleteObject(bitmap);
     }
@@ -273,6 +292,109 @@ struct DialogPanel {
     int px(int value) const { return owner.px(value); }
     RECT box(int left,int top,int right,int bottom) const {
         return {px(left+inset),px(top),px(right+inset),px(bottom)};
+    }
+
+    void drawLogo(HDC dc) {
+        const bool about=page==ID_ABOUT_PAGE;
+        auto& icon=about?aboutIcon:updateIcon;
+        const int pixels=px(about?96:48);
+        if (!icon && FAILED(LoadIconWithScaleDown(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_APP_ICON),
+                                                pixels,pixels,&icon))) return;
+        DrawIconEx(dc,px(inset+216)-pixels/2,px(about?144:133)-pixels/2,icon,pixels,pixels,0,nullptr,DI_NORMAL);
+    }
+
+    enum class Finish { Panel, Raised, Track, Field };
+
+    void material(Gdiplus::Graphics& g,RECT r,int radius,Finish finish=Finish::Panel) const {
+        using namespace Gdiplus;
+        const bool raised=finish==Finish::Raised;
+        const bool recessed=finish==Finish::Track || finish==Finish::Field;
+        const float x=r.left+.5f,y=r.top+.5f,w=float(r.right-r.left-1),h=float(r.bottom-r.top-1);
+        const float d=std::min({w,h,float(px(2*radius))});
+        GraphicsPath path;
+        path.AddArc(x,y,d,d,180,90);
+        path.AddArc(x+w-d,y,d,d,270,90);
+        path.AddArc(x+w-d,y+h-d,d,d,0,90);
+        path.AddArc(x,y+h-d,d,d,90,90);
+        path.CloseFigure();
+        if (!recessed) {
+            g.TranslateTransform(0,float(px(1)));
+            Pen shadow(Color(raised?0x25304058:0x12304058),float(px(3)));
+            g.DrawPath(&shadow,&path);
+            g.TranslateTransform(0,-float(px(1)));
+        }
+        const ARGB top=night?(raised?0xc5919bad:0x25ffffff):(raised?0xffffffff:0xaeffffff);
+        const ARGB bottom=night?(raised?0xb64f5868:0x0cffffff):(raised?0xd6ffffff:0x4cffffff);
+        LinearGradientBrush surface(PointF(x,y),PointF(x,y+h),
+            Color(recessed?0x23304159:top),Color(recessed?0x11304159:bottom));
+        SolidBrush field(night?Color(0xff1c1d20):Color(0xffffffff));
+        if (finish==Finish::Field) g.FillPath(&field,&path);
+        if (finish!=Finish::Field) g.FillPath(&surface,&path);
+        LinearGradientBrush shine(PointF(x,y),PointF(x,y+h),
+            Color(night?0x65ffffff:0xffffffff),Color(night?0x18ffffff:0x7fffffff));
+        Pen rim(&shine,float(px(1)));
+        g.DrawPath(&rim,&path);
+    }
+
+    RECT pageBody() const { return box(16,48,416,450); }
+
+    void paintPage(bool refresh=false) {
+        const auto body=pageBody();
+        const int w=body.right-body.left,h=body.bottom-body.top;
+        if (refresh || !cleanPanel.dc) {
+            for (int id:{ID_COMMAND_LIST,ID_INDEX_LIST,ID_UPDATE_NOTES})
+                SetWindowTheme(GetDlgItem(dialog,id),night?L"DarkMode_Explorer":nullptr,nullptr);
+            cleanPanel.allocate(background,{0,0,w,h});
+            if (cleanPanel.dc) BitBlt(cleanPanel.dc,0,0,w,h,background,body.left,body.top,SRCCOPY);
+        }
+        if (!refresh && cleanPanel.dc) BitBlt(background,body.left,body.top,w,h,cleanPanel.dc,0,0,SRCCOPY);
+        using namespace Gdiplus;
+        Graphics g(background);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        Pen divider(Color(night?0x22ffffff:0x19304159));
+        const auto group=[&](int top,int bottom,std::initializer_list<int> lines={}) {
+            material(g,box(22,top,410,bottom),20);
+            for (int y:lines) g.DrawLine(&divider,px(inset+38),px(y),px(inset+394),px(y));
+        };
+        switch (page) {
+        case ID_GENERAL_PAGE:
+            group(78,254);
+            group(270,420,{320,370});
+            break;
+        case ID_APPEARANCE:
+            material(g,box(22,53,409,97),22,Finish::Track);
+            group(106,160);
+            group(169,299);
+            group(308,444,{352,397});
+            material(g,box(140,313,398,349),18,Finish::Track);
+            break;
+        case ID_FILES_PAGE: group(54,258,{105,156,207}); break;
+        case ID_SIZE_PAGE:
+            group(82,282);
+            group(296,440,{344,392});
+            break;
+        case ID_SEARCH_PAGE: group(234,290); [[fallthrough]];
+        case ID_NETWORK_PAGE: group(54,222,{110,166}); break;
+        case ID_INDEX_CACHE:
+            group(60,156,{108});
+            group(168,218);
+            group(230,330,{280});
+            break;
+        case ID_INDEX_SKIP:
+            material(g,box(22,96,296,136),19,Finish::Field);
+            group(214,390);
+            break;
+        case ID_CUSTOMIZE:
+            group(73,321);
+            material(g,box(22,347,294,387),19,Finish::Track);
+            group(396,438);
+            break;
+        case ID_UPDATES:
+            group(53,205);
+            group(215,347,{314});
+            break;
+        case ID_ABOUT_PAGE: group(261,420,{314,367}); break;
+        }
     }
 
     void paintGlass(int width,int height) {
@@ -334,6 +456,7 @@ struct DialogPanel {
         }
         if (skipped) {
             skipped->dialog=dialog;
+            skipped->statusBox=box(28,402,693,431);
             skipped->list=GetDlgItem(dialog,ID_ROWS);
             SetWindowTextW(dialog,tr(Text::SpaceSkipTitle));
             SetDlgItemTextW(dialog,ID_QUERY_CLOSE,tr(Text::Close));
@@ -367,83 +490,90 @@ struct DialogPanel {
             return;
         }
         if (!query) {
+            paintPage(true);
+            controlBuffer.allocate(background,{0,0,px(400),px(60)});
             for (int i=0;i<int(std::size(sections));++i) {
-                const int top=61+i*45;
-                button(sections[i],box(12-rail,top,-10,top+39));
+                const int top=58+i*railStep;
+                button(sections[i],box(9-rail,top,-7,top+railStep));
             }
-            const int languages[]{ID_SYSTEM,ID_SIMPLIFIED,ID_TRADITIONAL,ID_ENGLISH};
             for (int i=0;i<4;++i) {
-                const int y=82+i*46;
-                button(languages[i],box(22,y,410,y+42));
+                const int y=78+i*languageStep;
+                button(languages[i],box(22,y,410,y+languageStep));
             }
-            button(ID_REOPEN,box(22,283,410,325));
-            button(ID_TAB_DEFAULT,box(22,332,410,374));
-            button(ID_START_SPACE,box(22,381,410,423));
+            button(ID_REOPEN,box(22,270,410,320));
+            button(ID_TAB_DEFAULT,box(22,321,410,370));
+            button(ID_START_SPACE,box(22,371,410,420));
             const int files[]{ID_HIDDEN,ID_PROTECTED,ID_EXTENSIONS,ID_COMPACT};
             for (int i=0;i<4;++i) {
-                const int y=80+i*48;
-                button(files[i],box(22,y,410,y+43));
+                const int y=54+i*51;
+                button(files[i],box(22,y,410,y+50));
             }
             for (int id=ID_FIND_FAST;id<=ID_MAP_SHARE;++id) {
-                const int y=80+((id-ID_FIND_FAST)%3)*52;
-                button(id,box(22,y,410,y+44));
+                const int y=54+((id-ID_FIND_FAST)%3)*56;
+                button(id,box(22,y,410,y+55));
             }
-            button(ID_INDEX_CACHE,box(22,236,410,280));
+            button(ID_INDEX_CACHE,box(22,234,410,290));
             button(ID_INDEX_BACK,box(22,15,56,49));
-            button(ID_INDEX_SKIP,box(22,178,410,222));
-            button(ID_INDEX_REBUILD,box(22,242,410,286));
-            button(ID_INDEX_CLEAR,box(22,294,410,338));
+            button(ID_INDEX_SKIP,box(22,168,410,218));
+            button(ID_INDEX_REBUILD,box(22,230,410,280));
+            button(ID_INDEX_CLEAR,box(22,281,410,330));
             button(ID_INDEX_NAME,box(35,105,284,128));
             SendDlgItemMessageW(dialog,ID_INDEX_NAME,EM_SETLIMITTEXT,255,0);
             button(ID_INDEX_ADD,box(306,96,410,136));
             button(ID_INDEX_FOLDER,box(22,146,212,184));
             button(ID_INDEX_DEV,box(220,146,410,184));
-            button(ID_INDEX_LIST,box(26,222,406,382));
             SendDlgItemMessageW(dialog,ID_INDEX_LIST,LB_SETITEMHEIGHT,0,px(32));
             button(ID_INDEX_REMOVE,box(22,396,212,434));
             button(ID_INDEX_RESET,box(220,396,410,434));
             for (int id=ID_HISTORY_PAGE;id<=ID_WEBSITE;++id) {
-                const int top=269+(id-ID_HISTORY_PAGE)*52;
-                button(id,box(102,top,330,top+42));
+                const int top=261+(id-ID_HISTORY_PAGE)*53;
+                button(id,box(22,top,410,top+52));
             }
-            button(ID_MOTION,box(22,370,212,408));
-            button(ID_TINT,box(220,370,410,408));
-            button(ID_UI_FONT,box(22,414,292,452));
-            button(ID_DEFAULT_FONT,box(300,414,410,452));
+            for (int i=0;i<3;++i) {
+                button(ID_THEME_SYSTEM+i,box(22+i*themeWidth,53,22+(i+1)*themeWidth,97));
+                button(ID_MOTION_OFF+i,box(140+i*motionWidth,313,140+(i+1)*motionWidth,349));
+            }
+            for (int i=0;i<4;++i) button(ID_TINT_SLATE+i,box(230+i*42,354,272+i*42,396));
+            button(ID_UI_FONT,box(30,399,294,440));
+            button(ID_DEFAULT_FONT,box(298,402,398,437));
             button(ID_QUERY_CLOSE,box(377,15,410,48));
             const auto list=GetDlgItem(dialog,ID_COMMAND_LIST);
             SendMessageW(list,LB_SETITEMHEIGHT,0,px(34));
-            MoveWindow(list,px(rail+22),px(76),px(388),px(34)*7,FALSE);
-            button(ID_SHORTCUT,box(22,350,294,384));
+            MoveWindow(list,px(rail+30),px(78),px(372),px(34)*7,FALSE);
+            SetWindowSubclass(GetDlgItem(dialog,ID_SHORTCUT),paintShortcut,1,reinterpret_cast<DWORD_PTR>(this));
+            button(ID_SHORTCUT,box(22,347,294,387));
             button(ID_BIND,box(302,348,410,386));
-            button(ID_CONTEXT,box(22,396,410,434));
+            button(ID_CONTEXT,box(22,396,410,438));
             button(ID_RESET_KEYS,box(220,458,410,496));
-            button(ID_WALLPAPER,box(22,103,212,142));
-            button(ID_CLEAR_WALL,box(220,103,410,142));
-            for (int i=0;i<3;++i) button(ID_THEME_SYSTEM+i,box(22+131*i,330,148+131*i,364));
-            button(ID_RESET_STYLE,box(22,458,166,496));
+            button(ID_WALLPAPER,box(235,115,354,151));
+            button(ID_CLEAR_WALL,box(362,115,398,151));
+            button(ID_RESET_STYLE,box(22,458,126,496));
             for (int i=0;i<3;++i) {
-                const int y=194+i*48;
-                button(ID_SIDE_ALPHA+i,box(110,y,346,y+34));
+                const int y=sliderTop(i);
+                button(ID_SIDE_ALPHA+i,box(110,y,342,y+34));
                 SendDlgItemMessageW(dialog,ID_SIDE_ALPHA+i,TBM_SETRANGE,FALSE,MAKELONG(0,100));
             }
-            for (int i=0;i<8;++i) {
-                const int top=86+i*39;
-                button(ID_SMART+i,box(22,top,410,top+37));
+            for (int i=0;i<5;++i) {
+                const int top=82+i*sizeStep;
+                button(ID_SMART+i,box(22,top,410,top+sizeStep));
             }
+            button(ID_SIZE_HDD,box(22,296,410,344));
+            button(ID_SIZE_NETWORK,box(22,345,410,392));
+            button(ID_CLEAR_SIZE,box(22,393,410,440));
             button(IDOK,box(306,458,410,496));
-            button(ID_UPDATE_NOTES,box(32,124,400,214));
-            for (int id=ID_UPDATE_OFF;id<=ID_UPDATE_ROUTE;++id) {
-                const int top=226+(id-ID_UPDATE_OFF)*32;
-                button(id,box(22,top,410,top+31));
+            button(ID_UPDATE_NOTES,box(39,112,393,193));
+            for (int id=ID_UPDATE_OFF;id<=ID_UPDATE_EXIT;++id) {
+                const int top=215+(id-ID_UPDATE_OFF)*updateStep;
+                button(id,box(22,top,410,top+updateStep));
             }
+            button(ID_UPDATE_ROUTE,box(22,315,410,347));
             button(ID_UPDATE_HISTORY,box(22,355,212,392));
             button(ID_UPDATE_CHECK,box(220,355,410,392));
             button(ID_UPDATE_SKIP,box(22,399,212,436));
             button(ID_UPDATE_LATER,box(220,399,410,436));
             button(ID_UPDATE_ACTION,box(220,458,410,496));
             updates.panel=dialog;
-            updateSettings();
+            updateSettings(true);
             return;
         }
         SetWindowTextW(dialog,tr(Text::Advanced));
@@ -517,9 +647,6 @@ struct DialogPanel {
     void updateControls() {
         const bool available=updates.latest.size!=0;
         const bool busy=updates.busy;
-        SetDlgItemTextW(dialog,ID_UPDATES,tr(Text::Updates));
-        for (int id=ID_UPDATE_CHECK;id<=ID_UPDATE_NOTES;++id)
-            ShowWindow(GetDlgItem(dialog,id),page==ID_UPDATES && (id<ID_UPDATE_SKIP || available)?SW_SHOWNA:SW_HIDE);
         if (page!=ID_UPDATES) return;
         SetDlgItemTextW(dialog,ID_UPDATE_OFF,tr(Text::UpdateOff));
         SetDlgItemTextW(dialog,ID_UPDATE_AUTO,tr(Text::UpdateAuto));
@@ -552,21 +679,22 @@ struct DialogPanel {
         if (status==Text::UpdateDownloading) text+=L"  "+to_wstring(updates.progress())+L"%";
         if (status==Text::UpdateReady || status==Text::UpdateFound || status==Text::UpdateDownloading)
             text+=L"   v"+updates.latest.version+L"  ·  "+formatSize(updates.latest.size);
-        label(dc,box(27,54,408,82),text,owner.strong,ink);
+        label(dc,box(38,57,394,84),text,owner.strong,ink);
         if (updates.checked) {
             std::tm local{};
             localtime_s(&local,&updates.checked);
             wchar_t time[32];
             wcsftime(time,32,L"  %Y-%m-%d  %H:%M",&local);
-            label(dc,box(28,82,410,106),tr(Text::UpdateLast)+wstring(time),owner.captionFont,muted);
+            label(dc,box(38,82,394,106),tr(Text::UpdateLast)+wstring(time),owner.captionFont,muted);
         }
         if (updates.latest.size) {
-            owner.glass(dc,box(22,116,410,222),Material::Panel);
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            material(g,box(29,106,403,199),12,Finish::Field);
             return;
         }
-        DrawIconEx(dc,px(inset+194),px(117),reinterpret_cast<HICON>(GetClassLongPtrW(owner.hwnd,GCLP_HICON)),
-                   px(44),px(44),0,nullptr,DI_NORMAL);
-        label(dc,box(22,169,410,202),tr(Text::UpdateHint),owner.captionFont,muted,DT_CENTER);
+        drawLogo(dc);
+        label(dc,box(30,160,402,195),tr(Text::UpdateHint),owner.captionFont,muted,DT_CENTER);
     }
 
     void updateAction(int id) {
@@ -576,6 +704,7 @@ struct DialogPanel {
         }
         if (id>=ID_UPDATE_OFF && id<=ID_UPDATE_EXIT) {
             if (id==selectedUpdateMode()) return;
+            moveChoice(ID_UPDATE_OFF,selectedUpdateMode()-ID_UPDATE_OFF);
             updates.automatic=id!=ID_UPDATE_OFF;
             updates.onExit=id==ID_UPDATE_EXIT;
         }
@@ -606,6 +735,36 @@ struct DialogPanel {
         InvalidateRect(GetDlgItem(dialog,ID_CONTEXT),nullptr,FALSE);
     }
 
+    static LRESULT CALLBACK paintShortcut(HWND field,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
+        if (msg==WM_NCCALCSIZE || msg==WM_NCPAINT) return 0;
+        if (msg==WM_ERASEBKGND) return 1;
+        if (msg!=WM_PAINT) {
+            const auto result=DefSubclassProc(field,msg,w,l);
+            if (msg==WM_SETFOCUS) HideCaret(field);
+            if (msg==WM_SETFOCUS || msg==WM_KILLFOCUS || msg==HKM_SETHOTKEY)
+                InvalidateRect(field,nullptr,FALSE);
+            return result;
+        }
+        const auto& sheet=*reinterpret_cast<DialogPanel*>(data);
+        PAINTSTRUCT ps;
+        const auto target=BeginPaint(field,&ps);
+        const auto dc=sheet.controlBuffer.dc?sheet.controlBuffer.dc:target;
+        RECT r;
+        GetClientRect(field,&r);
+        POINT origin{};
+        MapWindowPoints(field,sheet.dialog,&origin,1);
+        sheet.drawBackdrop(dc,r,origin);
+        SetBkMode(dc,TRANSPARENT);
+        const auto key=WORD(SendMessageW(field,HKM_GETHOTKEY,0,0));
+        if (GetFocus()==field) sheet.owner.glass(dc,r,Material::Focus,.5f);
+        label(dc,{sheet.px(10),0,sheet.px(40),r.bottom},L"\uE765",sheet.owner.icons,sheet.owner.selectionTint(),DT_CENTER);
+        label(dc,{sheet.px(45),0,r.right-sheet.px(12),r.bottom},key?shortcutName(key):tr(Text::NoDefault),
+              sheet.owner.font,key?ink:muted);
+        if (dc!=target) BitBlt(target,0,0,r.right,r.bottom,dc,0,0,SRCCOPY);
+        EndPaint(field,&ps);
+        return 0;
+    }
+
     void editCommand(int id) {
         if (id==ID_RESET_KEYS) {
             if (MessageBoxW(dialog,tr(Text::ResetCommandsPrompt),tr(Text::Customize),MB_YESNO|MB_DEFBUTTON2)!=IDYES) return;
@@ -634,6 +793,8 @@ struct DialogPanel {
     bool rulesEdited=false;
     bool indexPage() const { return page==ID_INDEX_CACHE || page==ID_INDEX_SKIP; }
     int section() const { return indexPage()?ID_SEARCH_PAGE:page; }
+    int sectionRow() const { return int(std::ranges::find(sections,section())-sections); }
+    int languageRow() const { return int(std::ranges::find(languages,ID_SIMPLIFIED+int(preference()))-languages); }
 
     void readIndexUsage(IndexAction action) {
         if (indexWork) return;
@@ -658,14 +819,14 @@ struct DialogPanel {
 
     void showRules(int selection) {
         const auto list=GetDlgItem(dialog,ID_INDEX_LIST);
+        const int rows=std::min(5,int(indexRules.size()));
+        MoveWindow(list,px(rail+30),px(222),px(372),rows*px(32),FALSE);
         SendMessageW(list,LB_RESETCONTENT,0,0);
         for (const auto& rule:indexRules)
             SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(rule.c_str()));
         SendMessageW(list,LB_SETCURSEL,std::min(selection,int(indexRules.size())-1),0);
-        ShowWindow(list,indexRules.empty()?SW_HIDE:SW_SHOWNA);
         EnableWindow(GetDlgItem(dialog,ID_INDEX_RESET),!indexRules.empty());
         EnableWindow(GetDlgItem(dialog,ID_INDEX_REMOVE),!indexRules.empty());
-        InvalidateRect(dialog,nullptr,FALSE);
     }
 
     void editRules(int id) {
@@ -707,18 +868,12 @@ struct DialogPanel {
         }
         rulesEdited=true;
         showRules(selected);
+        syncPageControls();
+        redrawPage();
     }
 
     void indexControls() {
         const bool manage=page==ID_INDEX_CACHE;
-        const bool rules=page==ID_INDEX_SKIP;
-        ShowWindow(GetDlgItem(dialog,ID_INDEX_CACHE),page==ID_SEARCH_PAGE?SW_SHOWNA:SW_HIDE);
-        ShowWindow(GetDlgItem(dialog,ID_INDEX_BACK),indexPage()?SW_SHOWNA:SW_HIDE);
-        for (int id:{ID_INDEX_SKIP,ID_INDEX_REBUILD,ID_INDEX_CLEAR})
-            ShowWindow(GetDlgItem(dialog,id),manage?SW_SHOWNA:SW_HIDE);
-        for (int id:{ID_INDEX_NAME,ID_INDEX_ADD,ID_INDEX_FOLDER,ID_INDEX_DEV,ID_INDEX_REMOVE,ID_INDEX_RESET})
-            ShowWindow(GetDlgItem(dialog,id),rules?SW_SHOWNA:SW_HIDE);
-        if (!rules) ShowWindow(GetDlgItem(dialog,ID_INDEX_LIST),SW_HIDE);
         if (page==ID_SEARCH_PAGE) SetDlgItemTextW(dialog,ID_INDEX_CACHE,tr(Text::IndexManage));
         if (!indexPage()) return;
         SetWindowTextW(dialog,tr(manage?Text::IndexManage:Text::IndexSkip));
@@ -744,33 +899,112 @@ struct DialogPanel {
         showRules(0);
     }
 
-    void updateSettings() {
-        for (int edit:{ID_INDEX_NAME,ID_SHORTCUT})
-            SendDlgItemMessageW(dialog,edit,WM_SETFONT,reinterpret_cast<WPARAM>(owner.font),FALSE);
-        SendDlgItemMessageW(dialog,ID_UPDATE_NOTES,WM_SETFONT,reinterpret_cast<WPARAM>(owner.captionFont),FALSE);
-        const bool main=page==ID_GENERAL_PAGE;
-        const bool files=page==ID_FILES_PAGE;
+    wstring startValue(int id) const {
+        if (id==ID_START_SPACE) return owner.startSpace.empty()?tr(Text::NoDefault):owner.startSpace;
+        if (owner.newTabPath.empty()) return tr(Text::Current);
+        return owner.newTabPath==L"computer:"?tr(Text::Computer):owner.newTabPath.native();
+    }
+
+    void cacheControl(bool polling=false) {
+        using State=FolderSizes::CacheState;
+        const auto state=folderSizes.cacheState.load();
+        const bool busy=state==State::Clearing || state==State::Measuring;
+        if (polling && busy) return;
+        if (!busy) KillTimer(dialog,5);
+        const auto control=GetDlgItem(dialog,ID_CLEAR_SIZE);
+        EnableWindow(control,cacheWriter && !busy);
+        auto label=cacheWriter?Text::ClearSizes:Text::SizeCacheOther;
+        if (busy) label=Text::Processing;
+        if (cacheWriter && state==State::Failed) label=Text::SizeCacheError;
+        SetWindowTextW(control,tr(label));
+        InvalidateRect(control,nullptr,FALSE);
+        if (busy) SetTimer(dialog,5,80,nullptr);
+    }
+
+    void redrawPage() const {
+        const auto area=box(0,0,432,512);
+        RedrawWindow(dialog,&area,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+    }
+
+    void syncPageControls() {
         const bool appearance=page==ID_APPEARANCE;
-        const bool customize=page==ID_CUSTOMIZE;
-        for (int i=0;i<int(std::size(sections));++i) {
-            SetDlgItemTextW(dialog,sections[i],tr(pages[i]));
-            if (sections[i]==page) SetWindowTextW(dialog,tr(pages[i]));
-        }
-        const Text links[]{Text::QuickSearch,Text::Advanced,Text::Syntax,Text::RemoteConnections,
-                           Text::NetworkPlaces,Text::MapDrive,Text::UpdateHistory,Text::AboutRepository,Text::AboutWebsite};
+        const bool rules=page==ID_INDEX_SKIP;
+        auto batch=BeginDeferWindowPos(32);
+        const auto show=[&](int id,bool visible) {
+            const auto child=GetDlgItem(dialog,id);
+            if (bool(GetWindowLongPtrW(child,GWL_STYLE)&WS_VISIBLE)==visible) return;
+            constexpr UINT flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOREDRAW;
+            batch=DeferWindowPos(batch,child,nullptr,0,0,0,0,flags|(visible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+        };
         for (int id=ID_FIND_FAST;id<=ID_WEBSITE;++id) {
             const int section=id<ID_SERVERS?ID_SEARCH_PAGE:id<ID_HISTORY_PAGE?ID_NETWORK_PAGE:ID_ABOUT_PAGE;
-            SetDlgItemTextW(dialog,id,tr(links[id-ID_FIND_FAST]));
-            ShowWindow(GetDlgItem(dialog,id),page==section?SW_SHOWNA:SW_HIDE);
+            show(id,page==section);
         }
-        for (int id:{ID_FIND_FAST,ID_FIND_QUERY}) EnableWindow(GetDlgItem(dialog,id),owner.tool==Tool::Browse);
+        show(ID_INDEX_CACHE,page==ID_SEARCH_PAGE);
+        show(ID_INDEX_BACK,indexPage());
+        for (int id:{ID_INDEX_SKIP,ID_INDEX_REBUILD,ID_INDEX_CLEAR}) show(id,page==ID_INDEX_CACHE);
+        for (int id:{ID_INDEX_NAME,ID_INDEX_ADD,ID_INDEX_FOLDER,ID_INDEX_DEV,ID_INDEX_REMOVE,ID_INDEX_RESET})
+            show(id,rules);
+        show(ID_INDEX_LIST,rules && !indexRules.empty());
+        for (int id=ID_MOTION_OFF;id<=ID_TINT_PURPLE;++id) show(id,appearance);
+        for (int id:{ID_UI_FONT,ID_DEFAULT_FONT}) show(id,appearance);
+        for (int id=ID_WALLPAPER;id<=ID_RESET_STYLE;++id) show(id,appearance);
+        for (int id=ID_THEME_SYSTEM;id<=ID_THEME_DARK;++id) show(id,appearance);
+        for (int id=ID_COMMAND_LIST;id<=ID_RESET_KEYS;++id) show(id,page==ID_CUSTOMIZE);
+        for (int id=ID_UPDATE_CHECK;id<=ID_UPDATE_NOTES;++id)
+            show(id,page==ID_UPDATES && (id<ID_UPDATE_SKIP || updates.latest.size));
+        for (int id:{ID_REOPEN,ID_TAB_DEFAULT,ID_START_SPACE}) show(id,page==ID_GENERAL_PAGE);
+        for (int id=ID_SIMPLIFIED;id<=ID_SYSTEM;++id) show(id,page==ID_GENERAL_PAGE);
+        for (int id:{ID_HIDDEN,ID_PROTECTED,ID_EXTENSIONS,ID_COMPACT}) show(id,page==ID_FILES_PAGE);
+        for (int id=ID_SMART;id<=ID_CLEAR_SIZE;++id) show(id,page==ID_SIZE_PAGE);
+        show(IDOK,page!=ID_UPDATES && page!=ID_CUSTOMIZE);
+        EndDeferWindowPos(batch);
+    }
+
+    void updateSettings(bool translate=false) {
+        const bool main=page==ID_GENERAL_PAGE;
+        const bool appearance=page==ID_APPEARANCE;
+        const bool customize=page==ID_CUSTOMIZE;
+        if (translate) {
+            for (int i=0;i<int(std::size(sections));++i) SetDlgItemTextW(dialog,sections[i],tr(pages[i]));
+            const Text links[]{Text::QuickSearch,Text::Advanced,Text::Syntax,Text::RemoteConnections,
+                               Text::NetworkPlaces,Text::MapDrive,Text::UpdateHistory,Text::AboutRepository,Text::AboutWebsite};
+            for (int id=ID_FIND_FAST;id<=ID_WEBSITE;++id) SetDlgItemTextW(dialog,id,tr(links[id-ID_FIND_FAST]));
+            const Text tints[]{Text::TintSlate,Text::Blue,Text::TintGreen,Text::Purple};
+            for (int id=ID_MOTION_OFF;id<=ID_TINT_PURPLE;++id) {
+                const bool motion=id<ID_TINT_SLATE;
+                const auto name=motion?levels[id-ID_MOTION_OFF]:tints[id-ID_TINT_SLATE];
+                SetDlgItemTextW(dialog,id,(wstring(tr(motion?Text::MotionLabel:Text::TintLabel))+L" "+tr(name)).c_str());
+            }
+            SetDlgItemTextW(dialog,ID_WALLPAPER,tr(Text::PickWallpaper));
+            SetDlgItemTextW(dialog,ID_CLEAR_WALL,tr(Text::ClearWallpaper));
+            SetDlgItemTextW(dialog,ID_RESET_STYLE,tr(Text::Reset));
+            constexpr Text themes[]{Text::FollowSystem,Text::Light,Text::Dark};
+            for (int i=0;i<3;++i) {
+                SetDlgItemTextW(dialog,ID_THEME_SYSTEM+i,tr(themes[i]));
+                SetDlgItemTextW(dialog,ID_SIDE_ALPHA+i,tr(regions[i]));
+            }
+            const Text labels[]{Text::SmartSizes,Text::AutoSizes,Text::HoverSizes,Text::ManualSizes,
+                                Text::OffSizes,Text::HddSizes,Text::NetworkSizes};
+            for (int i=0;i<int(std::size(labels));++i) SetDlgItemTextW(dialog,ID_SMART+i,tr(labels[i]));
+            SetDlgItemTextW(dialog,ID_SYSTEM,tr(Text::System));
+            SetDlgItemTextW(dialog,ID_PROTECTED,tr(Text::ShowProtected));
+            SetDlgItemTextW(dialog,ID_HIDDEN,tr(Text::ShowHidden));
+            SetDlgItemTextW(dialog,ID_EXTENSIONS,tr(Text::ShowExtensions));
+            SetDlgItemTextW(dialog,ID_COMPACT,tr(Text::Compact));
+            SetDlgItemTextW(dialog,ID_REOPEN,tr(Text::ReopenWindows));
+            SetDlgItemTextW(dialog,IDOK,tr(Text::Done));
+            SetDlgItemTextW(dialog,ID_QUERY_CLOSE,tr(Text::Close));
+        }
+        if (!indexPage()) SetWindowTextW(dialog,tr(pages[sectionRow()]));
+        if (page==ID_INDEX_SKIP || customize || page==ID_UPDATES) {
+            const int edit=customize?ID_SHORTCUT:page==ID_UPDATES?ID_UPDATE_NOTES:ID_INDEX_NAME;
+            const auto font=page==ID_UPDATES?owner.captionFont:owner.font;
+            SendDlgItemMessageW(dialog,edit,WM_SETFONT,reinterpret_cast<WPARAM>(font),FALSE);
+        }
+        if (page==ID_SEARCH_PAGE)
+            for (int id:{ID_FIND_FAST,ID_FIND_QUERY}) EnableWindow(GetDlgItem(dialog,id),owner.tool==Tool::Browse);
         indexControls();
-        const Text levels[]{Text::OffSizes,Text::MotionLow,Text::MotionNormal};
-        const Text tints[]{Text::TintSlate,Text::Blue,Text::TintGreen,Text::Purple};
-        SetDlgItemTextW(dialog,ID_MOTION,(wstring(tr(Text::MotionLabel))+L"   "+tr(levels[owner.motionLevel])).c_str());
-        SetDlgItemTextW(dialog,ID_TINT,(wstring(tr(Text::TintLabel))+L"   "+tr(tints[owner.accentIndex])).c_str());
-        for (int id:{ID_MOTION,ID_TINT,ID_UI_FONT,ID_DEFAULT_FONT})
-            ShowWindow(GetDlgItem(dialog,id),appearance?SW_SHOWNA:SW_HIDE);
         if (appearance) {
             LOGFONTW current{};
             GetObjectW(owner.font,sizeof(current),&current);
@@ -778,8 +1012,6 @@ struct DialogPanel {
             SetDlgItemTextW(dialog,ID_DEFAULT_FONT,tr(Text::DefaultFont));
             EnableWindow(GetDlgItem(dialog,ID_DEFAULT_FONT),!owner.fontFamily.empty());
         }
-        for (int id=ID_COMMAND_LIST;id<=ID_RESET_KEYS;++id)
-            ShowWindow(GetDlgItem(dialog,id),customize?SW_SHOWNA:SW_HIDE);
         if (customize) {
             SetWindowTextW(dialog,tr(Text::Customize));
             SetDlgItemTextW(dialog,ID_BIND,tr(Text::Apply));
@@ -792,50 +1024,24 @@ struct DialogPanel {
             SendMessageW(list,LB_SETCURSEL,commandRow,0);
             selectCommand();
         }
-        ShowWindow(GetDlgItem(dialog,IDOK),page==ID_UPDATES || customize?SW_HIDE:SW_SHOWNA);
         updateControls();
-        for (int id:{ID_REOPEN,ID_TAB_DEFAULT,ID_START_SPACE})
-            ShowWindow(GetDlgItem(dialog,id),main?SW_SHOWNA:SW_HIDE);
-        const auto target=owner.newTabPath.empty()?wstring(tr(Text::Current)):
-            owner.newTabPath==L"computer:"?wstring(tr(Text::Computer)):owner.newTabPath.native();
-        SetDlgItemTextW(dialog,ID_TAB_DEFAULT,(tr(Text::TabStart)+wstring(L"    ")+target).c_str());
-        SetDlgItemTextW(dialog,ID_START_SPACE,(tr(Text::StartSpace)+wstring(L"    ")+
-            (owner.startSpace.empty()?tr(Text::NoDefault):owner.startSpace.c_str())).c_str());
-        for (int id=ID_SIMPLIFIED;id<=ID_SYSTEM;++id)
-            ShowWindow(GetDlgItem(dialog,id),main?SW_SHOWNA:SW_HIDE);
-        for (int id:{ID_HIDDEN,ID_PROTECTED,ID_EXTENSIONS,ID_COMPACT})
-            ShowWindow(GetDlgItem(dialog,id),files?SW_SHOWNA:SW_HIDE);
-        for (int id=ID_SMART;id<=ID_CLEAR_SIZE;++id)
-            ShowWindow(GetDlgItem(dialog,id),page==ID_SIZE_PAGE?SW_SHOWNA:SW_HIDE);
-        for (int id=ID_WALLPAPER;id<=ID_RESET_STYLE;++id)
-            ShowWindow(GetDlgItem(dialog,id),appearance?SW_SHOWNA:SW_HIDE);
-        SetDlgItemTextW(dialog,ID_WALLPAPER,tr(Text::PickWallpaper));
-        SetDlgItemTextW(dialog,ID_CLEAR_WALL,tr(Text::ClearWallpaper));
-        SetDlgItemTextW(dialog,ID_RESET_STYLE,tr(Text::Reset));
-        constexpr Text themes[]{Text::FollowSystem,Text::Light,Text::Dark};
-        for (int i=0;i<3;++i) {
-            ShowWindow(GetDlgItem(dialog,ID_THEME_SYSTEM+i),appearance?SW_SHOWNA:SW_HIDE);
-            SetDlgItemTextW(dialog,ID_THEME_SYSTEM+i,tr(themes[i]));
+        if (main) for (int id:{ID_TAB_DEFAULT,ID_START_SPACE}) {
+            const auto name=tr(id==ID_TAB_DEFAULT?Text::TabStart:Text::StartSpace);
+            SetDlgItemTextW(dialog,id,(wstring(name)+L"    "+startValue(id)).c_str());
         }
-        EnableWindow(GetDlgItem(dialog,ID_CLEAR_WALL),bool(owner.wallpaper));
-        for (int i=0;i<3;++i) {
-            SetDlgItemTextW(dialog,ID_SIDE_ALPHA+i,tr(regions[i]));
-            SendDlgItemMessageW(dialog,ID_SIDE_ALPHA+i,TBM_SETPOS,TRUE,owner.transparency[i]);
+        if (appearance) {
+            EnableWindow(GetDlgItem(dialog,ID_CLEAR_WALL),bool(owner.wallpaper));
+            EnableWindow(GetDlgItem(dialog,ID_CONTENT_ALPHA),bool(owner.wallpaper));
+            for (int i=0;i<3;++i)
+                SendDlgItemMessageW(dialog,ID_SIDE_ALPHA+i,TBM_SETPOS,TRUE,owner.transparency[i]);
         }
-        EnableWindow(GetDlgItem(dialog,ID_CONTENT_ALPHA),bool(owner.wallpaper));
-        const Text labels[]{Text::SmartSizes,Text::AutoSizes,Text::HoverSizes,Text::ManualSizes,
-                            Text::OffSizes,Text::HddSizes,Text::NetworkSizes,Text::ClearSizes};
-        for (int i=0;i<8;++i) SetDlgItemTextW(dialog,ID_SMART+i,tr(labels[i]));
-        EnableWindow(GetDlgItem(dialog,ID_SIZE_HDD),owner.sizeMode==SizeMode::Smart);
-        EnableWindow(GetDlgItem(dialog,ID_SIZE_NETWORK),owner.sizeMode<=SizeMode::Automatic);
-        SetDlgItemTextW(dialog,ID_SYSTEM,tr(Text::System));
-        SetDlgItemTextW(dialog,ID_PROTECTED,tr(Text::ShowProtected));
-        SetDlgItemTextW(dialog,ID_HIDDEN,tr(Text::ShowHidden));
-        SetDlgItemTextW(dialog,ID_EXTENSIONS,tr(Text::ShowExtensions));
-        SetDlgItemTextW(dialog,ID_COMPACT,tr(Text::Compact));
-        SetDlgItemTextW(dialog,ID_REOPEN,tr(Text::ReopenWindows));
-        SetDlgItemTextW(dialog,IDOK,tr(Text::Done));
-        SetDlgItemTextW(dialog,ID_QUERY_CLOSE,tr(Text::Close));
+        if (page==ID_SIZE_PAGE) {
+            EnableWindow(GetDlgItem(dialog,ID_SIZE_HDD),owner.sizeMode==SizeMode::Smart);
+            EnableWindow(GetDlgItem(dialog,ID_SIZE_NETWORK),owner.sizeMode<=SizeMode::Automatic);
+            cacheControl();
+        }
+        syncPageControls();
+        if (!translate) return redrawPage();
         RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
     }
 
@@ -851,14 +1057,22 @@ struct DialogPanel {
         }
         if (std::ranges::find(sections,id)!=std::end(sections) || id==ID_INDEX_CACHE || id==ID_INDEX_SKIP) {
             saveIndexRules();
-            page=id;
+            if (page!=id) {
+                const int old=sectionRow();
+                page=id;
+                paintPage();
+                moveChoice(ID_SETTINGS,old);
+            }
             if (page==ID_INDEX_CACHE) readIndexUsage(IndexAction::Measure);
             if (page==ID_INDEX_SKIP) {
                 indexRules=owner.indexExclusions;
                 SetDlgItemTextW(dialog,ID_INDEX_NAME,L"");
             }
         }
-        if (id==ID_SIZE_PAGE) EnableWindow(GetDlgItem(dialog,ID_CLEAR_SIZE),TRUE);
+        if (id==ID_SIZE_PAGE) {
+            folderSizes.open(Window::data);
+            folderSizes.measureCache();
+        }
         if (id==ID_UPDATE_HISTORY) id=ID_HISTORY_PAGE;
         if (id>=ID_HISTORY_PAGE && id<=ID_WEBSITE) {
             constexpr LPCWSTR urls[]{L"https://github.com/wangh00/Wclar/releases",
@@ -871,21 +1085,44 @@ struct DialogPanel {
             return;
         }
         if (id>=ID_FIND_FAST && id<=ID_MAP_SHARE) return close(id);
-        if (id==ID_MOTION) {
-            owner.motionLevel=(owner.motionLevel+1)%3;
+        if (id>=ID_MOTION_OFF && id<=ID_MOTION_NORMAL) {
+            const int level=id-ID_MOTION_OFF;
+            if (level==owner.motionLevel) return;
+            const int old=owner.motionLevel;
+            owner.motionLevel=level;
             owner.setMotion();
             styleChanged=true;
+            return moveChoice(ID_MOTION_OFF,old);
         }
-        if (id==ID_TINT) {
-            owner.accentIndex=(owner.accentIndex+1)%4;
+        if (id>=ID_TINT_SLATE && id<=ID_TINT_PURPLE) {
+            const int tint=id-ID_TINT_SLATE;
+            if (tint==owner.accentIndex) return;
+            const int old=owner.accentIndex;
+            owner.accentIndex=tint;
             owner.refreshBackground();
             styleChanged=true;
+            return moveChoice(ID_TINT_SLATE,old);
         }
+        const auto toggle=toggleState(id);
+        if (toggle) moveChoice(id,*toggle);
         if (id>=ID_BIND && id<=ID_RESET_KEYS) return editCommand(id);
         if (id>=ID_THEME_SYSTEM && id<=ID_THEME_DARK) {
+            if (Window::theme==id-ID_THEME_SYSTEM) return;
+            const int old=Window::theme;
+            const bool wasDark=night;
             applyTheme(id-ID_THEME_SYSTEM);
             owner.saveSettings(L"theme");
-            paintGlass(px(rail+432),px(512));
+            if (wasDark!=night) {
+                if (owner.animate && owner.motionLevel==2) {
+                    RECT area;
+                    GetClientRect(dialog,&area);
+                    previousTheme.allocate(background,area);
+                    if (previousTheme.dc) BitBlt(previousTheme.dc,0,0,area.right,area.bottom,background,0,0,SRCCOPY);
+                }
+                paintGlass(px(rail+432),px(512));
+                paintPage(true);
+            }
+            return moveChoice(ID_THEME_SYSTEM,old);
         }
         if (id>=ID_UPDATE_CHECK && id<=ID_UPDATE_ACTION) return updateAction(id);
         if (id==ID_UI_FONT || id==ID_DEFAULT_FONT || id==ID_RESET_STYLE) {
@@ -926,6 +1163,10 @@ struct DialogPanel {
         }
         if (id==ID_CLEAR_WALL || id==ID_RESET_STYLE) {
             if (id==ID_RESET_STYLE) {
+                KillTimer(dialog,4);
+                movingGroup=0;
+                pageOpacity=0;
+                previousTheme.reset();
                 owner.transparency=Window::defaultTransparency;
                 owner.accentIndex=0;
                 owner.motionLevel=2;
@@ -936,12 +1177,15 @@ struct DialogPanel {
         }
         if (id>=ID_SMART && id<=ID_SIZE_NETWORK) {
             if (id<=ID_OFF) {
+                moveChoice(ID_SMART,int(owner.sizeMode));
                 owner.sizeMode=SizeMode(id-ID_SMART);
                 owner.saveSettings(L"folderSizes");
             }
             if (id==ID_SIZE_HDD) {
                 owner.sizeHdd=!owner.sizeHdd;
                 owner.saveSettings(L"sizeHdd");
+                const auto hint=box(29,53,410,83);
+                InvalidateRect(dialog,&hint,FALSE);
             }
             if (id==ID_SIZE_NETWORK) {
                 owner.sizeNetwork=!owner.sizeNetwork;
@@ -951,9 +1195,10 @@ struct DialogPanel {
         }
         if (id==ID_CLEAR_SIZE) {
             owner.resetSizes(true);
-            EnableWindow(GetDlgItem(dialog,id),FALSE);
+            return cacheControl();
         }
         if (id>=ID_SIMPLIFIED && id<=ID_SYSTEM) {
+            moveChoice(ID_SYSTEM,languageRow());
             selectLanguage(Language(id-ID_SIMPLIFIED));
             owner.saveSettings(L"language");
             updateWindowsLanguage();
@@ -997,38 +1242,147 @@ struct DialogPanel {
             owner.reopenWindows=!owner.reopenWindows;
             owner.saveSettings(L"reopenWindows");
         }
-        updateSettings();
+        if (toggle && id!=ID_REOPEN) return;
+        updateSettings(id>=ID_SIMPLIFIED && id<=ID_SYSTEM);
         if (id==ID_INDEX_SKIP) SetFocus(GetDlgItem(dialog,ID_INDEX_NAME));
         if (id==ID_INDEX_CACHE) SetFocus(GetDlgItem(dialog,ID_INDEX_BACK));
         if (id==ID_CUSTOMIZE) SetFocus(GetDlgItem(dialog,ID_COMMAND_LIST));
-        if (id==ID_APPEARANCE) SetFocus(GetDlgItem(dialog,ID_WALLPAPER));
+        if (id==ID_APPEARANCE) SetFocus(GetDlgItem(dialog,ID_THEME_SYSTEM+Window::theme));
         if (id==ID_UPDATES) SetFocus(GetDlgItem(dialog,ID_UPDATE_CHECK));
+    }
+
+    float position(int group,int selected) const {
+        if (group!=movingGroup) return float(selected);
+        return previousChoice+(selected-previousChoice)*styleMotion.value;
+    }
+
+    int choiceEdge(int top,int step,float row) const {
+        return int(std::round((top+step*row)*owner.dpi/96.f));
+    }
+
+    void redrawRail(float from,float to) const {
+        const auto edge=[&](float row) {return choiceEdge(58,railStep,row);};
+        const int oldTop=edge(from),oldBottom=edge(from+1);
+        const int newTop=edge(to),newBottom=edge(to+1);
+        if (oldTop==newTop && oldBottom==newBottom) return;
+        for (int i=0;i<int(std::size(sections));++i) {
+            const int top=edge(float(i)),bottom=edge(float(i+1));
+            if ((top<oldBottom && bottom>oldTop) || (top<newBottom && bottom>newTop))
+                InvalidateRect(GetDlgItem(dialog,sections[i]),nullptr,FALSE);
+        }
+    }
+
+    void moveChoice(int group,int old) {
+        const bool local=toggleState(group) && (!movingGroup || movingGroup==group);
+        const bool changingTheme=previousTheme.dc!=nullptr;
+        previousChoice=position(group,old);
+        if (group!=ID_THEME_SYSTEM) previousTheme.reset();
+        themeOpacity=150;
+        movingGroup=owner.animate?group:0;
+        styleMotion={animationTime(),owner.motionLevel==1?145:295,0};
+        if (movingGroup) SetTimer(dialog,4,15,nullptr);
+        if (!movingGroup) KillTimer(dialog,4);
+        pageOpacity=movingGroup==ID_SETTINGS?105:0;
+        if (group==ID_SETTINGS && !changingTheme) {
+            redrawRail(float(old),float(sectionRow()));
+            return;
+        }
+        if (local) {
+            InvalidateRect(GetDlgItem(dialog,group),nullptr,FALSE);
+            return;
+        }
+        RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+    }
+
+    void animateChoice() {
+        const float oldPosition=position(ID_SETTINGS,sectionRow());
+        const float t=std::min(1.f,float((animationTime()-styleMotion.start)/styleMotion.duration));
+        const int group=movingGroup;
+        styleMotion.value=owner.motionLevel==1?1-(1-t)*(1-t)*(1-t):
+            1-std::exp(-7*t)*(std::cos(7*t)+std::sin(7*t));
+        if (t>=1) {
+            movingGroup=0;
+            KillTimer(dialog,4);
+        }
+        if (previousTheme.dc) {
+            themeOpacity=BYTE(150*std::max(0.f,1-1.45f*t));
+            if (!themeOpacity) previousTheme.reset();
+            RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            return;
+        }
+        const auto redraw=[&](int id) { InvalidateRect(GetDlgItem(dialog,id),nullptr,FALSE); };
+        if (group==ID_SETTINGS) {
+            const float current=position(ID_SETTINGS,sectionRow());
+            redrawRail(oldPosition,current);
+            // The glass fades in once, independent of the selection spring's overshoot.
+            const float fade=std::max(0.f,1-2*t);
+            const BYTE opacity=BYTE(105*fade*fade);
+            if (opacity==pageOpacity) return;
+            pageOpacity=opacity;
+            const auto body=pageBody();
+            RedrawWindow(dialog,&body,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            return;
+        }
+        if (group==ID_SYSTEM) {
+            for (int id:languages) redraw(id);
+            return;
+        }
+        int count=1;
+        if (group==ID_SMART) count=5;
+        if (group==ID_THEME_SYSTEM || group==ID_MOTION_OFF || group==ID_UPDATE_OFF) count=3;
+        if (group==ID_TINT_SLATE) {
+            count=4;
+            for (int id=ID_SIDE_ALPHA;id<=ID_CONTENT_ALPHA;++id) redraw(id);
+        }
+        for (int i=0;i<count;++i) redraw(group+i);
+    }
+
+    void drawBackdrop(HDC dc,RECT area,POINT origin) const {
+        const int w=area.right-area.left,h=area.bottom-area.top;
+        BitBlt(dc,area.left,area.top,w,h,background,origin.x,origin.y,SRCCOPY);
+        if (previousTheme.dc)
+            GdiAlphaBlend(dc,area.left,area.top,w,h,previousTheme.dc,origin.x,origin.y,w,h,{AC_SRC_OVER,0,themeOpacity,0});
+        if (!pageOpacity || !cleanPanel.dc) return;
+        const auto body=pageBody();
+        const RECT source{origin.x,origin.y,origin.x+w,origin.y+h};
+        RECT part;
+        if (!IntersectRect(&part,&body,&source)) return;
+        const int width=part.right-part.left,height=part.bottom-part.top;
+        GdiAlphaBlend(dc,area.left+part.left-origin.x,area.top+part.top-origin.y,width,height,
+                      cleanPanel.dc,part.left-body.left,part.top-body.top,width,height,{AC_SRC_OVER,0,pageOpacity,0});
     }
 
     void drawSlider(const NMCUSTOMDRAW& draw) {
         const auto track=draw.hdr.hwndFrom;
         POINT origin{};
         MapWindowPoints(track,dialog,&origin,1);
-        RECT thumb,box;
-        GetClientRect(track,&box);
+        RECT thumb;
+        const auto box=draw.rc;
         SendMessageW(track,TBM_GETTHUMBRECT,0,reinterpret_cast<LPARAM>(&thumb));
-        BitBlt(draw.hdc,0,0,box.right,box.bottom,background,origin.x,origin.y,SRCCOPY);
+        drawBackdrop(draw.hdc,box,origin);
         const int x=(thumb.left+thumb.right)/2,y=box.bottom/2;
         const int margin=(thumb.right-thumb.left)/2+px(2);
         const bool enabled=IsWindowEnabled(track);
         using namespace Gdiplus;
         Graphics g(draw.hdc);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        Pen trackPen(Color(night?0x50ffffff:0x30313843),float(px(5)));
+        Pen trackPen(Color(night?0x38ffffff:0x22313843),float(px(6)));
         trackPen.SetLineCap(LineCapRound,LineCapRound,DashCapFlat);
         g.DrawLine(&trackPen,margin,y,int(box.right)-margin,y);
-        trackPen.SetColor(Color(night?0xffe8e9eb:enabled?0xff28292e:0xffbabcc0));
+        auto tint=owner.selectionTint();
+        if (movingGroup==ID_TINT_SLATE)
+            tint=mixColor(Window::accentColor(int(std::round(previousChoice))),tint,std::min(1.f,styleMotion.value));
+        trackPen.SetColor(Color(enabled?255:72,GetRValue(tint),GetGValue(tint),GetBValue(tint)));
         if (x>margin) g.DrawLine(&trackPen,margin,y,x,y);
-        const int radius=px(8);
-        SolidBrush knob(Color(enabled?0xffffffff:0xfff1f1f1));
-        Pen edge(Color(GetFocus()==track?0xff45464a:0x6040444a),float(px(1)));
-        g.FillEllipse(&knob,x-radius,y-radius,2*radius,2*radius);
-        g.DrawEllipse(&edge,x-radius,y-radius,2*radius,2*radius);
+        const int radius=px(GetCapture()==track?11:10);
+        const int center=std::clamp(x,radius+px(2),int(box.right)-radius-px(2));
+        const int left=center-radius,top=y-radius,d=radius*2;
+        SolidBrush shadow(Color(0x2b162238));
+        g.FillEllipse(&shadow,left,top+px(2),d,d);
+        SolidBrush knob(Color(enabled?0xfaffffff:0xaccdd3dd));
+        g.FillEllipse(&knob,left,top,d,d);
+        Pen edge(Color(GetFocus()==track?0xab447dbb:0x24223344),float(px(1)));
+        g.DrawEllipse(&edge,left,top,d,d);
     }
 
     void drawPlace(const DRAWITEMSTRUCT& draw) {
@@ -1052,18 +1406,269 @@ struct DialogPanel {
         label(dc,{r.right-px(38),r.top,r.right-px(6),r.bottom},checked?L"\uE73D":L"\uE739",owner.icons,checked?ink:muted,DT_CENTER);
     }
 
+    void drawListRow(const DRAWITEMSTRUCT& draw) {
+        const auto dc=draw.hDC;
+        auto row=draw.rcItem;
+        POINT origin{row.left,row.top};
+        MapWindowPoints(draw.hwndItem,dialog,&origin,1);
+        drawBackdrop(dc,row,origin);
+        SetBkMode(dc,TRANSPARENT);
+        InflateRect(&row,-px(2),-px(2));
+        if (draw.itemState&ODS_SELECTED) {
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            material(g,row,16,Finish::Raised);
+        }
+        if ((draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT))
+            owner.glass(dc,row,Material::Focus,.42f);
+    }
+
     void drawCommand(const DRAWITEMSTRUCT& draw) {
         if (draw.itemID==UINT(-1)) return;
         const auto& option=owner.commands[draw.itemID];
         const auto dc=draw.hDC;
         auto r=draw.rcItem;
-        BitBlt(dc,0,r.top,r.right,r.bottom-r.top,background,px(rail+22),px(76)+r.top,SRCCOPY);
-        SetBkMode(dc,TRANSPARENT);
-        if (draw.itemState&ODS_SELECTED) owner.glass(dc,r,Material::Active);
-        if ((draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT)) owner.glass(dc,r,Material::Focus);
+        drawListRow(draw);
         if (!option.hidden) label(dc,{0,r.top,px(30),r.bottom},L"\uE73E",owner.symbolSmall,ink,DT_CENTER);
         label(dc,{px(32),r.top,r.right-px(130),r.bottom},tr(option.label),owner.font,ink);
         label(dc,{r.right-px(130),r.top,r.right-px(12),r.bottom},shortcutName(option.key),owner.captionFont,muted,DT_RIGHT);
+    }
+
+    void drawStyleButton(const DRAWITEMSTRUCT& draw,POINT origin) {
+        using namespace Gdiplus;
+        const int id=draw.CtlID;
+        const auto dc=draw.hDC;
+        const bool pressed=draw.itemState&ODS_SELECTED;
+        const bool disabled=draw.itemState&ODS_DISABLED;
+        const bool hot=(SendMessageW(draw.hwndItem,BM_GETSTATE,0,0)&BST_HOT)!=0;
+        auto r=draw.rcItem;
+        const bool theme=id>=ID_THEME_SYSTEM && id<=ID_THEME_DARK;
+        const bool motion=id>=ID_MOTION_OFF && id<=ID_MOTION_NORMAL;
+        const bool tint=id>=ID_TINT_SLATE && id<=ID_TINT_PURPLE;
+        const int group=theme?ID_THEME_SYSTEM:motion?ID_MOTION_OFF:ID_TINT_SLATE;
+        const int selected=theme?Window::theme:motion?owner.motionLevel:owner.accentIndex;
+        const int index=id-group;
+        const bool active=index==selected;
+        const auto color=disabled?muted:ink;
+        if (theme || motion || tint) {
+            const int width=theme?themeWidth:motion?motionWidth:42;
+            const int left=inset+(theme?22:motion?140:230);
+            const float choice=position(group,selected);
+            const int startX=px(left)-origin.x;
+            const int x=startX+int(std::round(width*choice*owner.dpi/96.f));
+            Graphics g(dc);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            if (tint) {
+                const auto rgb=Window::accentColor(index);
+                const int cx=r.right/2,cy=r.bottom/2;
+                const int radius=px(pressed?10:hot?14:12);
+                const BYTE red=GetRValue(rgb),green=GetGValue(rgb),blue=GetBValue(rgb);
+                LinearGradientBrush swatch(Point(cx,cy-radius),Point(cx,cy+radius),
+                    Color(224,red,green,blue),Color(255,red,green,blue));
+                g.FillEllipse(&swatch,cx-radius,cy-radius,radius*2,radius*2);
+                const auto ring=owner.selectionTint();
+                Pen border(Color(255,GetRValue(ring),GetGValue(ring),GetBValue(ring)),float(px(2)));
+                g.DrawEllipse(&border,x+px(5),cy-px(16),px(32),px(32));
+            }
+            if (!tint) {
+                const int margin=px(theme?4:3);
+                const float travel=std::abs(selected-choice);
+                const float distance=std::abs(choice-previousChoice);
+                const int stretch=owner.motionLevel==2?int(px(12)*std::min({1.f,travel*2,distance*2})):0;
+                const int endX=px(left+3*width)-origin.x;
+                RECT lens{std::max(startX,x-stretch)+margin,margin,
+                          std::min(endX,x+px(width)+stretch)-margin,r.bottom-margin};
+                material(g,lens,22,Finish::Raised);
+            }
+        }
+        if (!tint) {
+            const int margin=px(pressed?5:3);
+            InflateRect(&r,-margin,-margin);
+            if (id!=ID_UI_FONT && !theme && !motion && !disabled) {
+                Graphics g(dc);
+                g.SetSmoothingMode(SmoothingModeAntiAlias);
+                material(g,r,18,Finish::Raised);
+            }
+            if (hot || pressed) owner.glass(dc,r,Material::Hover,pressed?1.f:.48f);
+        }
+        if ((draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT))
+            owner.glass(dc,r,Material::Focus,.42f);
+        if (tint) return;
+        if (theme) {
+            constexpr LPCWSTR symbols[]{L"\uE770",L"\uE706",L"\uE708"};
+            const auto name=controlText(draw.hwndItem);
+            const auto font=active?owner.strong:owner.font;
+            SelectObject(dc,font);
+            SIZE size{};
+            GetTextExtentPoint32W(dc,name.c_str(),int(name.size()),&size);
+            const int x=std::max(px(8),int(r.right-size.cx-px(22))/2);
+            label(dc,{x,0,x+px(18),r.bottom+r.top},symbols[index],owner.symbolSmall,active?owner.selectionTint():muted,DT_CENTER);
+            r.left=x+px(23);
+            label(dc,r,name,font,active?ink:muted);
+            return;
+        }
+        if (motion) {
+            label(dc,r,tr(levels[index]),owner.captionFont,active?ink:muted,DT_CENTER);
+            return;
+        }
+        if (id==ID_UI_FONT) {
+            LOGFONTW font{};
+            GetObjectW(owner.font,sizeof(font),&font);
+            label(dc,{px(8),0,px(82),draw.rcItem.bottom},tr(Text::FontLabel),owner.font,ink);
+            label(dc,{px(84),0,r.right-px(21),draw.rcItem.bottom},font.lfFaceName,owner.captionFont,muted,DT_RIGHT);
+            label(dc,{r.right-px(18),0,r.right,draw.rcItem.bottom},L"\uE76C",owner.symbolSmall,muted,DT_CENTER);
+            return;
+        }
+        if (id==ID_CLEAR_WALL) {
+            label(dc,r,L"\uE74D",owner.symbolSmall,color,DT_CENTER);
+            return;
+        }
+        label(dc,r,controlText(draw.hwndItem),id==ID_RESET_STYLE?owner.font:owner.captionFont,color,DT_CENTER);
+    }
+
+    std::optional<bool> toggleState(int id) const {
+        switch (id) {
+        case ID_REOPEN: return owner.reopenWindows;
+        case ID_HIDDEN: return (owner.hidden&HiddenFiles)!=0;
+        case ID_PROTECTED: return (owner.hidden&ProtectedFiles)!=0;
+        case ID_EXTENSIONS: return owner.extensions;
+        case ID_COMPACT: return owner.compact;
+        case ID_SIZE_HDD: return owner.sizeHdd;
+        case ID_SIZE_NETWORK: return owner.sizeNetwork;
+        case ID_CONTEXT: return !owner.commands[commandRow].hidden;
+        }
+        return std::nullopt;
+    }
+
+    void drawToggle(HDC dc,RECT r,int id,bool on,bool disabled,bool pressed) {
+        using namespace Gdiplus;
+        const float amount=std::clamp(position(id,on),0.f,1.f);
+        const auto off=mixColor(white,ink,.19f);
+        const auto tint=mixColor(off,owner.selectionTint(),disabled?amount*.32f:amount);
+        const int x=r.right-px(42),y=(r.top+r.bottom)/2;
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        Pen track(Color(255,GetRValue(tint),GetGValue(tint),GetBValue(tint)),float(px(24)));
+        track.SetLineCap(LineCapRound,LineCapRound,DashCapFlat);
+        g.DrawLine(&track,x+px(12),y,x+px(30),y);
+        const int stretch=pressed?px(3):int(px(12)*amount*(1-amount));
+        const int left=x+px(2)+int((px(18)-stretch)*amount);
+        const int d=px(20);
+        SolidBrush shadow(Color(0x33152842));
+        SolidBrush knob(Color(disabled?0xb0ffffff:0xffffffff));
+        g.FillEllipse(&shadow,left,y-d/2+px(1),d+stretch,d);
+        g.FillEllipse(&knob,left,y-d/2,d+stretch,d);
+    }
+
+    void drawSetting(const DRAWITEMSTRUCT& draw,POINT origin) {
+        const int id=draw.CtlID;
+        const auto dc=draw.hDC;
+        const bool disabled=draw.itemState&ODS_DISABLED;
+        const bool pressed=draw.itemState&ODS_SELECTED;
+        const bool hot=SendMessageW(draw.hwndItem,BM_GETSTATE,0,0)&BST_HOT;
+        const bool focus=(draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT);
+        const auto color=disabled?muted:ink;
+        const auto tint=disabled?muted:owner.selectionTint();
+        const auto text=controlText(draw.hwndItem);
+        auto r=draw.rcItem;
+        const bool primary=id==IDOK || (id==ID_UPDATE_ACTION && !updates.busy) ||
+            (id==ID_UPDATE_CHECK && !updates.latest.size);
+        const bool action=primary || id==ID_QUERY_CLOSE || id==ID_INDEX_BACK ||
+            id==ID_BIND || id==ID_RESET_KEYS || id==ID_UPDATE_CHECK ||
+            (id>=ID_UPDATE_HISTORY && id<=ID_UPDATE_ACTION) ||
+            (id>=ID_INDEX_ADD && id<=ID_INDEX_DEV) || id==ID_INDEX_REMOVE || id==ID_INDEX_RESET;
+        auto face=r;
+        const int margin=px(pressed?5:3);
+        InflateRect(&face,-margin,-margin);
+        if (action) {
+            if (primary) owner.glass(dc,face,Material::MenuHighlight);
+            if (!primary) {
+                Gdiplus::Graphics g(dc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                material(g,face,18,Finish::Raised);
+            }
+        }
+        if (!disabled && (pressed || hot)) owner.glass(dc,face,Material::Hover,pressed?1.f:.48f);
+        if (focus) owner.glass(dc,r,Material::Focus,.42f);
+        if (action) {
+            if (id==ID_QUERY_CLOSE || id==ID_INDEX_BACK)
+                return label(dc,r,id==ID_QUERY_CLOSE?L"\uE711":L"\uE72B",owner.symbolSmall,color,DT_CENTER);
+            return label(dc,r,text,primary?owner.strong:owner.font,primary?white:color,DT_CENTER);
+        }
+
+        const auto choice=[&](int group,int selected,bool active,int top,int step,int last) {
+            const bool nav=group==ID_SETTINGS;
+            const float row=std::clamp(position(group,selected),0.f,float(last));
+            const int y=choiceEdge(top,step,row)-origin.y;
+            const int bottom=choiceEdge(top,step,row+1)-origin.y;
+            if (y<r.bottom && bottom>0) {
+                Gdiplus::Graphics g(dc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                const int insetY=px(group==ID_UPDATE_OFF?2:3);
+                material(g,{px(4),y+insetY,r.right-px(4),bottom-insetY},20,Finish::Raised);
+            }
+            const bool notify=id==ID_UPDATES && updates.notify();
+            if (notify) tagDot(dc,r.right-px(15),r.bottom/2,px(8),0);
+            if (!nav && active) label(dc,{r.right-px(42),0,r.right-px(9),r.bottom},L"\uE73E",owner.icons,tint,DT_CENTER);
+            r.left+=px(16);
+            r.right-=px(notify?24:nav?9:39);
+            const auto font=active?owner.strong:owner.font;
+            label(dc,r,text,notify && displayLanguage()==Language::English?owner.captionFont:font,nav && !active?muted:color);
+        };
+        if (std::ranges::find(sections,id)!=std::end(sections))
+            return choice(ID_SETTINGS,sectionRow(),id==section(),58,railStep,int(std::size(sections))-1);
+        if (id>=ID_SIMPLIFIED && id<=ID_SYSTEM) {
+            const int selected=languageRow();
+            return choice(ID_SYSTEM,selected,id==languages[selected],78,languageStep,int(std::size(languages))-1);
+        }
+        if (id>=ID_SMART && id<=ID_OFF)
+            return choice(ID_SMART,int(owner.sizeMode),id==ID_SMART+int(owner.sizeMode),82,sizeStep,ID_OFF-ID_SMART);
+        if (id>=ID_UPDATE_OFF && id<=ID_UPDATE_EXIT)
+            return choice(ID_UPDATE_OFF,selectedUpdateMode()-ID_UPDATE_OFF,id==selectedUpdateMode(),215,updateStep,ID_UPDATE_EXIT-ID_UPDATE_OFF);
+
+        r.left+=px(16);
+        r.right-=px(16);
+        if (const auto on=toggleState(id)) {
+            drawToggle(dc,r,id,*on,disabled,pressed);
+            r.right-=px(52);
+            return label(dc,r,text,owner.font,color);
+        }
+        if (id==ID_TAB_DEFAULT || id==ID_START_SPACE || id==ID_UPDATE_ROUTE) {
+            const bool route=id==ID_UPDATE_ROUTE;
+            const auto name=tr(route?Text::UpdateRoute:id==ID_TAB_DEFAULT?Text::TabStart:Text::StartSpace);
+            const int split=px(id==ID_TAB_DEFAULT?140:182);
+            wstring value;
+            if (route) {
+                const wstring routes[]{tr(Text::UpdateDefault),L"GitHub",L"gh-proxy.com · "+wstring(tr(Text::UpdateProxy))};
+                value=routes[updates.route];
+            }
+            if (!route) value=startValue(id);
+            label(dc,{r.left,0,split,r.bottom},name,owner.font,color);
+            label(dc,{split,0,r.right-px(24),r.bottom},value,owner.captionFont,muted,DT_RIGHT);
+            return label(dc,{r.right-px(18),0,r.right,r.bottom},route?L"\uE8AB":L"\uE70D",owner.symbolSmall,tint,DT_CENTER);
+        }
+        if (id==ID_CLEAR_SIZE) {
+            label(dc,r,formatSize(folderSizes.diskBytes.load()),owner.captionFont,muted,DT_RIGHT);
+            return label(dc,r,text,owner.font,color);
+        }
+        constexpr LPCWSTR symbols[]{L"\uE945",L"\uE71C",L"\uE897",L"\uE968",L"\uE774",L"\uE8CE",L"\uE81C",L"\uE943",L"\uE774"};
+        LPCWSTR symbol=L"\uE8B7";
+        if (id>=ID_FIND_FAST && id<=ID_WEBSITE) symbol=symbols[id-ID_FIND_FAST];
+        if (id==ID_INDEX_CACHE) symbol=L"\uE950";
+        if (id==ID_INDEX_REBUILD) symbol=L"\uE72C";
+        if (id==ID_INDEX_CLEAR) symbol=L"\uE74D";
+        label(dc,{r.left,0,r.left+px(22),r.bottom},symbol,owner.icons,tint,DT_CENTER);
+        r.left+=px(35);
+        if (id!=ID_INDEX_REBUILD && id!=ID_INDEX_CLEAR) {
+            const bool web=id>=ID_HISTORY_PAGE && id<=ID_WEBSITE;
+            label(dc,{r.right-px(18),0,r.right,r.bottom},web?L"\uE8A7":L"\uE76C",owner.symbolSmall,muted,DT_CENTER);
+            r.right-=px(24);
+        }
+        if (id==ID_INDEX_SKIP) {
+            label(dc,r,to_wstring(owner.indexExclusions.size()),owner.captionFont,muted,DT_RIGHT);
+            r.right-=px(40);
+        }
+        label(dc,r,text,owner.font,color);
     }
 
     void drawButton(const DRAWITEMSTRUCT& draw) {
@@ -1072,13 +1677,17 @@ struct DialogPanel {
         auto r=draw.rcItem;
         POINT origin{};
         MapWindowPoints(draw.hwndItem,dialog,&origin,1);
-        BitBlt(dc,0,0,r.right,r.bottom,background,origin.x,origin.y,SRCCOPY);
+        drawBackdrop(dc,r,origin);
         SetBkMode(dc,TRANSPARENT);
+        if (page==ID_APPEARANCE && ((id>=ID_THEME_SYSTEM && id<=ID_THEME_DARK) ||
+            (id>=ID_MOTION_OFF && id<=ID_TINT_PURPLE) || id==ID_UI_FONT || id==ID_DEFAULT_FONT ||
+            id==ID_WALLPAPER || id==ID_CLEAR_WALL || id==ID_RESET_STYLE))
+            return drawStyleButton(draw,origin);
+        if (inset) return drawSetting(draw,origin);
         const bool preset=id>=ID_TIME_ALL && id<=ID_TIME_MONTH;
         const bool selected=preset && GetDlgItemInt(dialog,ID_DAYS,nullptr,FALSE)==UINT(presets[id-ID_TIME_ALL]);
         const bool active=skipped && skipped->filter==id;
-        const bool dark=id==IDOK || selected || (id==ID_SKIP_RETRY && !(draw.itemState&ODS_DISABLED)) ||
-            (id==ID_UPDATE_ACTION && !updates.busy) || (id==ID_UPDATE_CHECK && !updates.latest.size);
+        const bool dark=id==IDOK || selected || (id==ID_SKIP_RETRY && !(draw.itemState&ODS_DISABLED));
         const bool pressed=draw.itemState&ODS_SELECTED;
         const bool focus=(draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT);
         if (pressed || focus) InflateRect(&r,-px(2),-px(2));
@@ -1090,86 +1699,13 @@ struct DialogPanel {
         if (!dark && (pressed || (SendMessageW(draw.hwndItem,BM_GETSTATE,0,0)&BST_HOT)))
             owner.glass(dc,r,Material::Hover);
         if (focus) owner.glass(dc,draw.rcItem,Material::Focus);
-        if (id==ID_INDEX_BACK) {
-            owner.glass(dc,r,Material::Input);
-            label(dc,r,L"\uE72B",owner.symbolSmall,ink,DT_CENTER);
-            return;
-        }
         if (id==ID_QUERY_CLOSE) {
             label(dc,r,L"\uE711",owner.symbolSmall,ink,DT_CENTER);
-            return;
-        }
-        if (id==ID_UPDATE_CHECK || (id>=ID_UPDATE_HISTORY && id<=ID_UPDATE_ACTION)) {
-            if (!dark) owner.glass(dc,r,Material::Input);
-            const auto color=draw.itemState&ODS_DISABLED?muted:dark?white:ink;
-            label(dc,r,controlText(draw.hwndItem),dark?owner.strong:owner.font,color,DT_CENTER);
             return;
         }
         if (skipped) {
             const auto color=draw.itemState&ODS_DISABLED?RGB(145,145,145):dark?white:ink;
             label(dc,r,controlText(draw.hwndItem),active || dark?owner.strong:owner.font,color,DT_CENTER);
-            return;
-        }
-        if (!quick && !query && id!=IDOK) {
-            const bool checked=id==int(preference())+ID_SIMPLIFIED || id==selectedUpdateMode() ||
-                (id==ID_CONTEXT && !owner.commands[commandRow].hidden) ||
-                (id==ID_HIDDEN && (owner.hidden&1)) || (id==ID_PROTECTED && (owner.hidden&2)) || (id==ID_EXTENSIONS && owner.extensions) ||
-                (id==ID_REOPEN && owner.reopenWindows) || (id==ID_COMPACT && owner.compact) || id==ID_SMART+int(owner.sizeMode) ||
-                (id==ID_SIZE_HDD && owner.sizeHdd) || (id==ID_SIZE_NETWORK && owner.sizeNetwork);
-            if (id==ID_CLEAR_SIZE) {
-                const auto bytes=(draw.itemState&ODS_DISABLED)?0:folderSizes.diskBytes.load();
-                label(dc,{r.left,r.top,r.right-px(16),r.bottom},formatSize(bytes),owner.captionFont,muted,DT_RIGHT);
-            }
-            if (id==ID_UPDATE_ROUTE) {
-                const wstring routes[]{tr(Text::UpdateDefault),L"GitHub",L"gh-proxy.com · "+wstring(tr(Text::UpdateProxy))};
-                label(dc,{r.left,r.top,r.right-px(34),r.bottom},routes[updates.route],owner.captionFont,muted,DT_RIGHT);
-                label(dc,{r.right-px(32),r.top,r.right-px(8),r.bottom},L"\uE8AB",owner.symbolSmall,muted,DT_CENTER);
-            }
-            if (std::ranges::find(sections,id)!=std::end(sections)) {
-                if (id==section()) owner.glass(dc,r,Material::Active);
-                if (id==ID_UPDATES && updates.notify()) tagDot(dc,r.right-px(16),r.bottom/2,px(8),0);
-                r.left+=px(14);
-                label(dc,r,controlText(draw.hwndItem),id==section()?owner.strong:owner.font,id==section()?ink:muted);
-                return;
-            }
-            if ((id>=ID_MOTION && id<=ID_DEFAULT_FONT) || id==ID_TAB_DEFAULT || id==ID_START_SPACE ||
-                (id>=ID_INDEX_SKIP && id<=ID_INDEX_REMOVE)) {
-                owner.glass(dc,r,Material::Input);
-                if (id==ID_INDEX_CACHE || id==ID_INDEX_SKIP) {
-                    label(dc,{r.right-px(38),r.top,r.right-px(10),r.bottom},L"\uE76C",owner.symbolSmall,muted,DT_CENTER);
-                    if (id==ID_INDEX_SKIP)
-                        label(dc,{r.left,r.top,r.right-px(41),r.bottom},to_wstring(owner.indexExclusions.size()),owner.font,muted,DT_RIGHT);
-                }
-                if (id==ID_TINT) {
-                    const int x=r.right-px(19),y=r.bottom/2;
-                    const auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
-                    const auto pen=SelectObject(dc,GetStockObject(NULL_PEN));
-                    SetDCBrushColor(dc,owner.selectionTint());
-                    Ellipse(dc,x-px(6),y-px(6),x+px(6),y+px(6));
-                    SelectObject(dc,brush);
-                    SelectObject(dc,pen);
-                    r.right-=px(22);
-                }
-                label(dc,r,controlText(draw.hwndItem),owner.font,draw.itemState&ODS_DISABLED?muted:ink,DT_CENTER);
-                return;
-            }
-            if (id>=ID_THEME_SYSTEM && id<=ID_THEME_DARK) {
-                const bool activeTheme=id==ID_THEME_SYSTEM+Window::theme;
-                owner.glass(dc,r,activeTheme?Material::Primary:Material::Input);
-                label(dc,r,controlText(draw.hwndItem),owner.font,activeTheme?white:ink,DT_CENTER);
-                return;
-            }
-            if (id==ID_WALLPAPER || id==ID_CLEAR_WALL || id==ID_RESET_STYLE || id==ID_BIND || id==ID_RESET_KEYS) {
-                owner.glass(dc,r,Material::Input);
-                label(dc,r,controlText(draw.hwndItem),owner.font,draw.itemState&ODS_DISABLED?muted:ink,DT_CENTER);
-                return;
-            }
-            if (checked) {
-                owner.glass(dc,r,Material::Active);
-                label(dc,{r.right-px(42),r.top,r.right-px(10),r.bottom},L"\uE73E",owner.icons,ink,DT_CENTER);
-            }
-            r.left+=px(15);
-            label(dc,r,controlText(draw.hwndItem),checked?owner.strong:owner.font,draw.itemState&ODS_DISABLED?muted:ink);
             return;
         }
         if (query && (id==ID_QUERY_RESET || id==IDOK)) {
@@ -1248,22 +1784,27 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         SetWindowLongPtrW(dialog,DWLP_USER,l);
         auto& sheet=*reinterpret_cast<DialogPanel*>(l);
         sheet.dialog=dialog;
+        if (sheet.skipped) sheet.owner.skippedDialog=dialog;
         sheet.setup();
         return TRUE;
     }
     auto* state=reinterpret_cast<DialogPanel*>(GetWindowLongPtrW(dialog,DWLP_USER));
     if (!state) return FALSE;
     auto& sheet=*state;
+    if (sheet.skipped && sheet.owner.skippedDialog!=dialog) return FALSE;
     switch (msg) {
     case Updates::changed:
         if (sheet.result) return TRUE;
         if (w) {
-            const auto progress=sheet.box(26,54,409,82);
+            const auto progress=sheet.box(38,57,394,84);
             if (sheet.page==ID_UPDATES) InvalidateRect(dialog,&progress,FALSE);
             return TRUE;
         }
+        InvalidateRect(GetDlgItem(dialog,ID_UPDATES),nullptr,FALSE);
+        if (sheet.page!=ID_UPDATES) return TRUE;
         sheet.updateControls();
-        RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        sheet.syncPageControls();
+        sheet.redrawPage();
         return TRUE;
     case WM_NOTIFY: {
         if (sheet.skipped && w==ID_ROWS) {
@@ -1276,7 +1817,12 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             return FALSE;
         const auto& draw=*reinterpret_cast<NMCUSTOMDRAW*>(l);
         if (draw.dwDrawStage!=CDDS_PREPAINT) return FALSE;
-        sheet.drawSlider(draw);
+        auto slider=draw;
+        // Trackbar prepaint can supply an empty rc even on a full repaint.
+        GetClientRect(slider.hdr.hwndFrom,&slider.rc);
+        if (sheet.controlBuffer.dc) slider.hdc=sheet.controlBuffer.dc;
+        sheet.drawSlider(slider);
+        if (slider.hdc!=draw.hdc) BitBlt(draw.hdc,0,0,slider.rc.right,slider.rc.bottom,slider.hdc,0,0,SRCCOPY);
         SetWindowLongPtrW(dialog,DWLP_MSGRESULT,CDRF_SKIPDEFAULT);
         return TRUE;
     }
@@ -1291,19 +1837,28 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         sheet.owner.transparency[index]=value;
         sheet.styleChanged=true;
         sheet.owner.refreshBackground();
-        const int y=194+index*48;
-        const auto percent=sheet.box(347,y,401,y+34);
+        const int y=sheet.sliderTop(index);
+        const auto percent=sheet.box(343,y,394,y+34);
         InvalidateRect(dialog,&percent,FALSE);
         return TRUE;
     }
     case WM_TIMER:
+        if (w==5) {
+            if (sheet.page!=ID_SIZE_PAGE) KillTimer(dialog,5);
+            if (sheet.page==ID_SIZE_PAGE) sheet.cacheControl(true);
+            return TRUE;
+        }
+        if (w==4 && sheet.movingGroup) {
+            sheet.animateChoice();
+            return TRUE;
+        }
         if (w==3 && sheet.indexWork && sheet.indexWork->ready) {
             KillTimer(dialog,3);
             sheet.indexUsage=sheet.indexWork->usage;
             sheet.indexWork.reset();
             if (sheet.page==ID_INDEX_CACHE) {
                 sheet.indexControls();
-                InvalidateRect(dialog,nullptr,FALSE);
+                sheet.redrawPage();
             }
             if (sheet.indexUsage.errors) showError(dialog,tr(Text::IndexCleanError));
             return TRUE;
@@ -1321,18 +1876,22 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
     case WM_ERASEBKGND: return TRUE;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        const auto dc=BeginPaint(dialog,&ps);
+        const auto target=BeginPaint(dialog,&ps);
         const auto r=ps.rcPaint;
-        BitBlt(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,sheet.background,r.left,r.top,SRCCOPY);
+        HDC buffer{};
+        const auto paint=BeginBufferedPaint(target,&r,BPBF_COMPATIBLEBITMAP,nullptr,&buffer);
+        const auto dc=paint?buffer:target;
+        sheet.drawBackdrop(dc,r,{r.left,r.top});
         if (sheet.skipped) {
             const auto& view=*sheet.skipped;
             SetBkMode(dc,TRANSPARENT);
             wstring status=view.status;
             if (sheet.owner.scanning) status=tr(Text::Scanning)+formatSize(sheet.owner.report->total);
             if (view.retry) status=tr(Text::SkipWait)+to_wstring(view.retry->checked.load())+L" / "+to_wstring(view.targets.size());
-            label(dc,sheet.box(28,402,693,431),status,sheet.owner.captionFont,muted);
+            label(dc,view.statusBox,status,sheet.owner.captionFont,muted);
             if (sheet.owner.report->skipped>SkipDetails::limit)
                 label(dc,sheet.box(400,14,649,49),tr(Text::SkipLimit),sheet.owner.captionFont,muted,DT_RIGHT);
+            if (paint) EndBufferedPaint(paint,TRUE);
             EndPaint(dialog,&ps);
             return TRUE;
         }
@@ -1350,16 +1909,15 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         }
         if (sheet.page==ID_INDEX_CACHE) {
             const auto usage=sheet.indexWork?L"…":formatSize(sheet.indexUsage.bytes);
-            label(dc,sheet.box(32,75,242,115),tr(Text::IndexUsage),sheet.owner.font,ink);
-            label(dc,sheet.box(242,75,400,115),usage,sheet.owner.strong,ink,DT_RIGHT);
-            label(dc,sheet.box(32,115,300,155),tr(Text::IndexAutomatic),sheet.owner.font,ink);
-            label(dc,sheet.box(300,115,400,155),tr(Text::IndexEnabled),sheet.owner.font,muted,DT_RIGHT);
+            label(dc,sheet.box(38,60,242,108),tr(Text::IndexUsage),sheet.owner.font,ink);
+            label(dc,sheet.box(242,60,394,108),usage,sheet.owner.strong,ink,DT_RIGHT);
+            label(dc,sheet.box(38,108,300,156),tr(Text::IndexAutomatic),sheet.owner.font,ink);
+            label(dc,sheet.box(300,108,394,156),tr(Text::IndexEnabled),sheet.owner.font,muted,DT_RIGHT);
             if (!sheet.indexWork && !IsWindowEnabled(GetDlgItem(dialog,ID_INDEX_REBUILD)))
                 label(dc,sheet.box(24,346,410,380),tr(Text::IndexUnavailable),sheet.owner.captionFont,muted,DT_CENTER);
         }
         if (sheet.page==ID_INDEX_SKIP) {
             label(dc,sheet.box(25,54,410,88),tr(Text::IndexExplain),sheet.owner.captionFont,muted);
-            sheet.owner.glass(dc,sheet.box(22,96,296,136),Material::Input);
             static const auto names=[] {
                 wstring text;
                 for (const auto name:developerFolders) {
@@ -1374,20 +1932,22 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
         }
         if (sheet.page==ID_APPEARANCE) {
             const auto& window=sheet.owner;
-            label(dc,sheet.box(28,51,394,74),tr(Text::Wallpaper),window.captionFont,muted);
-            label(dc,sheet.box(28,73,401,99),window.wallpaper?window.wallpaperFile.filename().wstring():tr(Text::NoWallpaper),window.font,ink);
-            label(dc,sheet.box(28,158,404,188),tr(Text::Transparency),window.captionFont,muted);
+            label(dc,sheet.box(38,111,231,134),tr(Text::Wallpaper),window.font,ink);
+            label(dc,sheet.box(38,133,231,155),window.wallpaper?window.wallpaperFile.filename().wstring():tr(Text::NoWallpaper),window.captionFont,muted);
+            label(dc,sheet.box(38,173,394,197),tr(Text::Transparency),window.captionFont,muted);
             for (int i=0;i<3;++i) {
-                const int y=194+i*48;
+                const int y=sheet.sliderTop(i);
                 const auto color=i==2 && !window.wallpaper?muted:ink;
-                label(dc,sheet.box(29,y,108,y+34),tr(regions[i]),window.font,color);
-                label(dc,sheet.box(347,y,401,y+34),to_wstring(window.transparency[i])+L"%",window.font,color,DT_RIGHT);
+                label(dc,sheet.box(38,y,110,y+34),tr(regions[i]),window.font,color);
+                label(dc,sheet.box(343,y,394,y+34),to_wstring(window.transparency[i])+L"%",window.captionFont,color,DT_RIGHT);
             }
+            label(dc,sheet.box(38,309,138,353),tr(Text::MotionLabel),window.font,ink);
+            label(dc,sheet.box(38,353,228,397),tr(Text::TintLabel),window.font,ink);
         }
         if (sheet.page==ID_UPDATES) sheet.paintUpdate(dc);
         if (sheet.page==ID_CUSTOMIZE) {
-            label(dc,sheet.box(28,47,406,74),tr(Text::MenuHint),sheet.owner.captionFont,muted);
-            label(dc,sheet.box(28,316,406,347),tr(Text::ShortcutHint),sheet.owner.captionFont,muted);
+            label(dc,sheet.box(28,46,406,71),tr(Text::MenuHint),sheet.owner.captionFont,muted);
+            label(dc,sheet.box(28,321,406,347),tr(Text::ShortcutHint),sheet.owner.captionFont,muted);
         }
         if (sheet.inset) {
             const int rail=sheet.px(sheet.inset);
@@ -1396,8 +1956,7 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             if (sheet.page==ID_GENERAL_PAGE)
                 label(dc,sheet.box(29,51,410,80),tr(Text::Language),sheet.owner.captionFont,muted);
             if (sheet.page==ID_ABOUT_PAGE) {
-                DrawIconEx(dc,rail+sheet.px(174),sheet.px(102),reinterpret_cast<HICON>(GetClassLongPtrW(sheet.owner.hwnd,GCLP_HICON)),
-                           sheet.px(84),sheet.px(84),0,nullptr,DI_NORMAL);
+                sheet.drawLogo(dc);
                 label(dc,sheet.box(22,207,410,242),L"Wclar   v"+wstring(currentVersion()),sheet.owner.titleFont,ink,DT_CENTER);
             }
         }
@@ -1408,6 +1967,7 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             SetBkMode(dc,TRANSPARENT);
             label(dc,sheet.box(26,344,494,367),sheet.error,sheet.owner.captionFont,RGB(172,46,36),DT_RIGHT);
         }
+        if (paint) EndBufferedPaint(paint,TRUE);
         EndPaint(dialog,&ps);
         return TRUE;
     }
@@ -1426,10 +1986,7 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             if (draw.itemID>=sheet.indexRules.size()) return TRUE;
             const auto dc=draw.hDC;
             auto row=draw.rcItem;
-            BitBlt(dc,0,row.top,row.right,row.bottom-row.top,sheet.background,sheet.px(sheet.rail+26),sheet.px(222)+row.top,SRCCOPY);
-            SetBkMode(dc,TRANSPARENT);
-            if (draw.itemState&ODS_SELECTED) sheet.owner.glass(dc,row,Material::Active);
-            if ((draw.itemState&ODS_FOCUS) && !(draw.itemState&ODS_NOFOCUSRECT)) sheet.owner.glass(dc,row,Material::Focus);
+            sheet.drawListRow(draw);
             const auto& path=sheet.indexRules[draw.itemID];
             label(dc,{0,row.top,sheet.px(36),row.bottom},path.is_absolute()?L"\uE8B7":L"\uE8EC",sheet.owner.symbolSmall,muted,DT_CENTER);
             row.left+=sheet.px(38);
@@ -1445,8 +2002,15 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             sheet.drawPlace(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
             return TRUE;
         }
-        sheet.drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
-        return TRUE;
+        {
+            auto draw=*reinterpret_cast<DRAWITEMSTRUCT*>(l);
+            const auto target=draw.hDC;
+            if (sheet.controlBuffer.dc) draw.hDC=sheet.controlBuffer.dc;
+            sheet.drawButton(draw);
+            if (target!=draw.hDC)
+                BitBlt(target,0,0,draw.rcItem.right,draw.rcItem.bottom,draw.hDC,0,0,SRCCOPY);
+            return TRUE;
+        }
     case WM_CTLCOLORLISTBOX:
         if (GetDlgCtrlID(reinterpret_cast<HWND>(l))==ID_INDEX_LIST) return reinterpret_cast<INT_PTR>(GetStockObject(NULL_BRUSH));
         return FALSE;
@@ -1521,13 +2085,20 @@ INT_PTR CALLBACK panelProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
             return TRUE;
         }
         if (HIWORD(w)==EN_CHANGE) {
-            sheet.error=nullptr;
+            if (sheet.error) {
+                sheet.error=nullptr;
+                const auto errorBox=sheet.box(26,344,494,367);
+                InvalidateRect(dialog,&errorBox,FALSE);
+            }
             if (id==ID_DAYS)
                 for (int button=ID_TIME_ALL;button<=ID_TIME_MONTH;++button)
                     InvalidateRect(GetDlgItem(dialog,button),nullptr,FALSE);
         }
-        if (HIWORD(w)==EN_CHANGE || HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS)
-            InvalidateRect(dialog,nullptr,FALSE);
+        if ((HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS) && id>=ID_NAME && id<=ID_QUERY_CONTENT) {
+            auto field=sheet.inputs[id-ID_NAME];
+            InflateRect(&field,2,2);
+            InvalidateRect(dialog,&field,FALSE);
+        }
         return TRUE;
     }
     }
@@ -1581,5 +2152,6 @@ void Window::skippedItems() {
     DialogPanel sheet{*this,nullptr,&view};
     const auto result=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_SKIPPED),hwnd,panelProc,
                                      reinterpret_cast<LPARAM>(&sheet));
+    skippedDialog=nullptr;
     if (result==ID_SKIP_RESCAN) command(ScanAgain);
 }

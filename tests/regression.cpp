@@ -199,6 +199,40 @@ static bool regression(const Path& base) {
     CHECK(applyNames(window.hwnd,moved->moves,true) && fs::exists(another));
     CHECK(applyNames(window.hwnd,moved->moves,false) && !fs::exists(another));
 
+    const auto copiedFile=base/source.filename();
+    auto snapshot=execute({Copy,{source},base});
+    CHECK(snapshot->created.size()==1 && snapshot->created.front().contents==4);
+    Job undoCopy{Recycle,{copiedFile}};
+    undoCopy.playback=Undo;
+    undoCopy.expected=snapshot->created;
+    const auto written=fs::last_write_time(copiedFile);
+    std::ofstream(copiedFile,std::ios::app)<<"12345";
+    fs::last_write_time(copiedFile,written);
+    CHECK(execute(undoCopy)->results.front().state==Text::SourceChanged && fs::file_size(copiedFile)==9);
+    if (snapshot->created.front().changed) {
+        Sleep(20);
+        std::ofstream(copiedFile)<<"ZZZZ";
+        fs::last_write_time(copiedFile,written);
+        CHECK(execute(undoCopy)->results.front().state==Text::SourceChanged && fs::exists(copiedFile));
+    }
+
+    const auto alpha=base/L"alpha",beta=base/L"beta";
+    std::ofstream(alpha)<<"a";
+    std::ofstream(beta)<<"b";
+    Job swap{Rename,{alpha,beta}};
+    swap.expected={{alpha,beta},{beta,alpha}};
+    for (auto& row:swap.expected) CHECK(identity(row.before,row.volume,row.id));
+    CHECK(execute(swap)->completedWork==4 && std::ifstream(alpha).peek()=='b');
+    swap.playback=Undo;
+    swap.sources={beta,alpha};
+    CHECK(execute(swap)->completedWork==4 && std::ifstream(alpha).peek()=='a');
+    swap.playback=Redo;
+    swap.sources={alpha,beta};
+    swap.expected.back().after=base/L"missing"/L"file";
+    CHECK(execute(swap)->results.front().state==Text::Failed);
+    CHECK(std::ifstream(alpha).peek()=='a' && std::ifstream(beta).peek()=='b');
+    CHECK(fs::is_empty(base/L"Recovery"));
+
     const auto search=std::make_shared<Scan>();
     std::jthread reader([&] {
         searchContent(window.hwnd,0,left,{search,L"content:\"connection timeout\" ext:txt",0,false,0});
@@ -226,7 +260,13 @@ static bool regression(const Path& base) {
     folder.add(L"项目合同.pdf",0,1024,{});
     folder.add(L"IMG_0001.jpg",0,2048,{});
     std::atomic_bool stop=false;
-    for (const auto query:{L"xmht",L"xiangmu ext:pdf",L"IMG_????.jpg",L"type:image"})
+    for (const auto query:{L"size:>1kb size:=1kb",L"size:=1kb size:>1kb",L"size:1kb size:2kb",
+                          L"size:2kb size:1kb",L"size:2kb size:0..1kb",L"size:<0b size:0b"}) {
+        const auto empty=findNames(catalogs,{std::make_shared<Scan>(),query,0,false,0},stop);
+        CHECK(empty.finished && empty.order.empty() && empty.hint==tr(Text::NoMatch));
+    }
+    CHECK(!findNames(catalogs,{std::make_shared<Scan>(),L"size:2kb..1kb",0,false,0},stop).hint.empty());
+    for (const auto query:{L"size:1kb..2kb size:=2kb",L"size:>=1kb size:1kb",L"xmht",L"xiangmu ext:pdf",L"IMG_????.jpg",L"type:image"})
         CHECK(findNames(catalogs,{std::make_shared<Scan>(),query,0,false,0},stop).order.size()==1);
 
     folder.add(L"abcdefghijklmnop_MiXeD_项目.TXT",0,4096,{});
@@ -434,6 +474,32 @@ static bool regression(const Path& base) {
     CHECK(wait(missingOnly) && missingOnly->checked==1 && sizes.get(b,0).bytes==7);
     sizes.invalidate(b,true);
     CHECK(!sizes.get(b,0).measured && sizes.get(a,0).measured>1);
+    const auto branch=base/L"branch";
+    for (const auto& path:{base,branch,branch/L"sub",base/L"branch-old",base/L"branch2"})
+        sizes.remember(path,{15,100});
+    sizes.invalidateBatch({branch.native(),(branch/L"sub").native(),(base/L"BRANCH").native(),(b/L"x").native()});
+    CHECK(sizes.get(base,0).measured==1 && sizes.get(branch,0).measured==1 && sizes.get(branch/L"sub",0).measured==1);
+    CHECK(sizes.get(base/L"branch-old",0).measured==100 && sizes.get(base/L"branch2",0).measured==100);
+
+    const auto sizeFile=base/L"FolderSize"/L"tree.db";
+    fs::create_directories(sizeFile.parent_path());
+    std::ofstream(sizeFile)<<"cache";
+    sizes.clear();
+    CHECK(fs::exists(sizeFile) && sizes.get(a,0).measured>1);
+    const auto idle=[&] {
+        const auto end=GetTickCount64()+5000;
+        while (sizes.cacheState==FolderSizes::CacheState::Clearing && GetTickCount64()<end) Sleep(5);
+        return sizes.cacheState.load();
+    };
+    cacheWriter=true;
+    const auto held=CreateFileW(sizeFile.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    CHECK(held!=INVALID_HANDLE_VALUE);
+    sizes.clear();
+    CHECK(idle()==FolderSizes::CacheState::Failed && sizes.diskBytes==5 && fs::exists(sizeFile));
+    CloseHandle(held);
+    sizes.clear();
+    CHECK(idle()==FolderSizes::CacheState::Ready && !sizes.diskBytes && !fs::exists(sizeFile));
+    cacheWriter=false;
     DestroyWindow(window.hwnd);
     return true;
 }
