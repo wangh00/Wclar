@@ -419,16 +419,22 @@ RECT takeSpace(RECT& rest,bool across,Bytes part,Bytes total) {
     return item;
 }
 
-bool layoutSpaceTiles(vector<Window::SpaceMark>& marks,RECT plot,const int* widths,int minHeight,int gap) {
+struct TileWidth {
+    int minimum,withName;
+};
+
+bool layoutSpaceTiles(vector<Window::SpaceMark>& marks,RECT plot,const TileWidth* widths,int minHeight,int stackHeight,int gap) {
     const int count=int(marks.size());
     std::array<Bytes,maxMapTiles+1> sums{};
     for (int i=0;i<count;++i) sums[i+1]=sums[i]+marks[i].bytes;
-    // A horizontal strip can show all three values on one line.
+    // Prefer tiles that fit both fields, then favour compact rectangles over thin strips.
     const auto score=[&](int i,RECT r) {
         const int w=r.right-r.left,h=r.bottom-r.top;
-        if (w<widths[i] || h<minHeight) return -1.;
-        const bool size=(h>=2*minHeight && w>=3*minHeight) || w>=widths[i]+6*minHeight;
-        return (size?2.:1.)+double(std::min(w,h))/std::max(w,h);
+        if (w<widths[i].minimum || h<minHeight) return -1.;
+        const bool pair=h>=stackHeight || w>=widths[i].withName;
+        const double shape=double(std::min(w,2*h))/std::max(w,2*h);
+        const bool thin=w>6*h || h>3*w;
+        return (pair?2.:1.)+shape-(thin?.5:0.);
     };
     using Boxes=std::array<RECT,maxMapTiles>;
     Boxes best;
@@ -448,7 +454,7 @@ bool layoutSpaceTiles(vector<Window::SpaceMark>& marks,RECT plot,const int* widt
         for (bool across:{true,false}) {
             auto rest=box;
             const auto head=takeSpace(rest,across,sums[mid]-sums[begin],total);
-            if (head.right-head.left<widths[begin] || rest.right-rest.left<widths[mid] ||
+            if (head.right-head.left<widths[begin].minimum || rest.right-rest.left<widths[mid].minimum ||
                 head.bottom-head.top<minHeight || rest.bottom-rest.top<minHeight) continue;
             const double right=self(self,mid,end,rest,trial);
             if (right<0) continue;
@@ -462,9 +468,10 @@ bool layoutSpaceTiles(vector<Window::SpaceMark>& marks,RECT plot,const int* widt
     double quality=partition(partition,0,count,plot,best);
 
     // Equal-count bands also cover grids that no near-half split can pack.
+    const int minWidth=std::ranges::min_element(widths,widths+count,{},&TileWidth::minimum)->minimum;
     for (bool across:{true,false}) {
         const int span=across?plot.right-plot.left:plot.bottom-plot.top;
-        const int bands=std::min(count,span/(across?*std::min_element(widths,widths+count):minHeight));
+        const int bands=std::min(count,span/(across?minWidth:minHeight));
         for (int n=1;n<=bands;++n) {
             Boxes trial;
             auto rest=plot;
@@ -524,16 +531,13 @@ void Window::groupSpace() {
     TEXTMETRICW metrics{};
     GetTextMetricsW(dc,&metrics);
     const int minHeight=std::max(px(22),int(metrics.tmHeight)+px(2))+2*gap;
+    const int stackHeight=2*metrics.tmHeight+px(2)+2*gap;
     const auto measured=[&](const wstring& name) {
         SIZE size{};
         GetTextExtentPoint32W(dc,name.c_str(),int(name.size()),&size);
         return int(size.cx);
     };
-    std::array<int,maxMapTiles> widths{};
-    for (int i=0;i<limit;++i) {
-        const auto name=report->rows[rowIndex[i]].path.filename();
-        widths[i]=std::clamp(measured(name.native())+px(16)+2*gap,px(56),px(88));
-    }
+    std::array<TileWidth,maxMapTiles> widths{};
     vector<SpaceMark> tiles;
     tiles.reserve(maxMapTiles);
     const auto layout=[&](int singles,int external,bool card) {
@@ -547,8 +551,16 @@ void Window::groupSpace() {
         const auto fitsArea=[&](Bytes bytes,int width) {
             return area*bytes/mapBytes>=double(width-1)*(minHeight-1);
         };
+        if (!fitsArea(sum(singles)-sum(singles-1),px(56))) return false;
         for (int i=singles-1;i>=0;--i) {
-            if (!fitsArea(sum(i+1)-sum(i),widths[i])) return false;
+            const auto& row=report->rows[rowIndex[i]];
+            if (!widths[i].minimum) {
+                const int name=measured(row.path.filename().native());
+                const int size=measured(formatSize(row.size));
+                const int minimum=std::clamp(name+px(16)+2*gap,px(56),px(88));
+                widths[i]={std::max(minimum,size+px(2)+2*gap),std::min(name,px(88))+size+px(32)+2*gap};
+            }
+            if (!fitsArea(row.size,widths[i].minimum)) return false;
         }
         tiles.clear();
         for (int i=0;i<singles;++i) tiles.push_back(item(i,i+1));
@@ -557,10 +569,11 @@ void Window::groupSpace() {
             const auto group=item(singles,count);
             const int width=measured(group.groupName())+2*(px(13)+gap);
             if (!fitsArea(group.bytes,width)) return false;
-            required[singles]=width;
+            const int size=measured(formatSize(group.bytes));
+            required[singles]={std::max(width,measured(tr(Text::Other))+size+px(22)+2*gap),width+size+px(8)};
             tiles.push_back(group);
         }
-        if (!layoutSpaceTiles(tiles,plot,required.data(),minHeight,gap)) return false;
+        if (!layoutSpaceTiles(tiles,plot,required.data(),minHeight,stackHeight,gap)) return false;
         spaceMarks=tiles;
         for (int i=0;i<external+int(card);++i) {
             const bool grouped=i==external;
@@ -643,6 +656,7 @@ COLORREF Window::spaceColor(int row) const {
 }
 
 void Window::arrangeSpace() {
+    if (spaceHot>=0) hint(ShowTool);
     spaceMarks.clear();
     spaceHot=spacePressed=-1;
     spaceHotCount=1;
@@ -721,7 +735,10 @@ const Window::SpaceMark* Window::spaceAt(POINT pt) const {
 
 void Window::trackSpace(int row,int count) {
     if ((spaceHot==row && spaceHotCount==count) || IsRectEmpty(&spacePlot)) return;
-    if (spaceHot>=0) ListView_RedrawItems(results,spaceHot,spaceHot+spaceHotCount-1);
+    if (spaceHot>=0) {
+        if (!reportFilter) hint(ShowTool);
+        ListView_RedrawItems(results,spaceHot,spaceHot+spaceHotCount-1);
+    }
     spaceHot=row;
     spaceHotCount=count;
     if (row>=0) ListView_RedrawItems(results,row,row+count-1);
@@ -892,6 +909,10 @@ void Window::paintSpacePlot(HDC dc) {
     const int saved=SaveDC(dc);
     IntersectClipRect(dc,spacePlot.left,spacePlot.top,spacePlot.right,spacePlot.bottom);
     const bool zoom=progress<1 && !IsRectEmpty(&spaceOrigin) && motionLevel==2;
+    SelectObject(dc,captionFont);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc,&metrics);
+    const int stackHeight=2*metrics.tmHeight+px(2);
     const auto tile=[&](RECT r,const SpaceMark& mark,bool hot,float shown) {
         const auto base=spaceColor(mark.row);
         const float strength=shown*(hot?1.f:spaceHot!=-1?.52f:.85f);
@@ -934,7 +955,10 @@ void Window::paintSpacePlot(HDC dc) {
             GetTextExtentPoint32W(dc,value.c_str(),int(value.size()),&extent);
             return int(extent.cx);
         };
-        const int pad=std::min(px(13),width/10);
+        const int sizeWidth=measure(size,captionFont);
+        if (width<sizeWidth || height<metrics.tmHeight) continue;
+        const bool stacked=height>=stackHeight;
+        const int pad=std::min({px(12),width/(stacked?10:14),(width-sizeWidth)/2});
         const auto left=r.left+pad,right=r.right-pad;
         if (m.external && m.count>1) {
             const auto mid=(r.top+r.bottom)/2;
@@ -964,29 +988,35 @@ void Window::paintSpacePlot(HDC dc) {
             }
             label(dc,box,name,face,text);
         };
-        const bool large=width>=px(94) && height>=px(92);
-        const bool stacked=height>=px(50) && measure(size,captionFont)<=right-left;
+        const int available=right-left;
+        const int ratioWidth=measure(ratio,captionFont);
+        const int gap=width<px(110)?px(6):px(8);
         if (!stacked) {
-            const auto start=left+(m.external?px(20):0);
+            const int start=left+(m.external?px(20):0);
             if (m.external) label(dc,{r.left,r.top,start,r.bottom},L"\u25cf",font,spaceColor(m.row),DT_CENTER);
-            const auto sizeLeft=right-measure(ratio,captionFont)-px(16)-measure(size,captionFont);
             const int nameWidth=measure(name,captionFont);
-            const int required=m.count==1?std::min(nameWidth,px(88)):nameWidth;
-            if (sizeLeft-start>=required+px(12)) {
-                drawName({start,r.top,sizeLeft-px(12),r.bottom},captionFont);
-                label(dc,{sizeLeft,r.top,right,r.bottom},size,captionFont,text);
-                label(dc,{sizeLeft,r.top,right,r.bottom},ratio,captionFont,text,DT_RIGHT);
+            const int room=right-start-sizeWidth-gap;
+            if (room<std::min(nameWidth,px(30))) {
+                label(dc,{left,r.top,right,r.bottom},size,captionFont,text,DT_CENTER);
                 continue;
             }
-            drawName({start,r.top,right,r.bottom},captionFont);
+            const bool showRatio=room>=nameWidth+gap+ratioWidth;
+            const int end=right-(showRatio?gap+ratioWidth:0);
+            drawName({start,r.top,end-sizeWidth-gap,r.bottom},captionFont);
+            label(dc,{end-sizeWidth,r.top,end,r.bottom},size,captionFont,text,DT_RIGHT);
+            if (showRatio) label(dc,{end+gap,r.top,right,r.bottom},ratio,captionFont,text,DT_RIGHT);
             continue;
         }
-        const bool bold=large && (measure(name,strong)<=right-left || measure(name,captionFont)>right-left);
-        drawName({left,r.top,right,r.top+std::min(px(40),height/2)},bold?strong:captionFont);
-        const auto sizeTop=r.bottom-std::min(px(42),height/2);
-        if (large) label(dc,{left,sizeTop-px(14),right,sizeTop+px(6)},ratio,captionFont,text);
-        const bool bigSize=large && measure(size,titleFont)<=right-left;
+        const bool large=width>=px(94) && height>=px(92);
+        const bool bold=large && (measure(name,strong)<=available || measure(name,captionFont)>available);
+        const auto middle=(r.top+r.bottom)/2;
+        drawName({left,r.top,right,std::min(r.top+px(40),middle)},bold?strong:captionFont);
+        const auto sizeTop=std::max(middle,r.bottom-px(42));
+        const bool bigSize=large && measure(size,titleFont)<=available;
         label(dc,{left,sizeTop,right,r.bottom},size,bigSize?titleFont:captionFont,text);
+        if (large) label(dc,{left,sizeTop-px(14),right,sizeTop+px(6)},ratio,captionFont,text);
+        if (!large && available>=sizeWidth+gap+ratioWidth)
+            label(dc,{left+sizeWidth+gap,sizeTop,right,r.bottom},ratio,captionFont,text,DT_RIGHT);
     }
     RestoreDC(dc,saved);
 }
@@ -1179,6 +1209,15 @@ void Window::drawSpace(HDC dc) {
 
 LRESULT Window::spaceNotify(NMHDR* header) {
     const auto& job=*report;
+    if (header->code==TTN_GETDISPINFOW) {
+        const auto mark=spaceAt(pointer);
+        if (!mark) return 0;
+        const auto name=mark->count==1?job.rows[rowIndex[mark->row]].path.filename().wstring():mark->groupName();
+        tip=name+L"\n"+formatSize(mark->bytes)+L"   \u00b7   "+percent(mark->bytes,spaceTotal());
+        SendMessageW(tooltips,TTM_SETMAXTIPWIDTH,0,px(420));
+        reinterpret_cast<NMTTDISPINFOW*>(header)->lpszText=tip.data();
+        return 0;
+    }
     if (header->code==NM_CUSTOMDRAW) {
         auto& draw=*reinterpret_cast<NMLVCUSTOMDRAW*>(header);
         const auto result=draw.nmcd.dwDrawStage==CDDS_POSTPAINT?LRESULT(CDRF_DODEFAULT):styleRows(draw);

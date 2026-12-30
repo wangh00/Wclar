@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.2
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.2/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **See sizes on small Disk usage tiles.** The map keeps the size visible even when the name and percentage no longer fit. Labels adapt to the window size, font and display scaling.
+- **Hover for details.** Point to a tile to see its full name, size and percentage of the current view. For the Other group, the tooltip shows the item count, combined size and percentage.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **修复「空间分析」地图中部分色块只显示名称、不显示大小的问题**。地图会根据窗口大小、字体和显示缩放调整排版。空间不足时先隐藏占比，再缩短名称，优先保留大小。
+- **悬停查看完整信息**。将鼠标移到色块上，即可查看完整名称、大小和在当前视图中的占比。移到「其他」上，还能查看合并的项目数和总大小。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.1.1
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.1/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

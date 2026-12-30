@@ -1607,6 +1607,8 @@ LRESULT Window::notify(NMHDR* header) {
     }
     if (header->hwndFrom==results) return toolNotify(header);
     if (header->code==TTN_GETDISPINFOW && header->hwndFrom==tooltips) {
+        if (tool==Tool::Space && !reportFilter && spaceHot>=0) return spaceNotify(header);
+        SendMessageW(tooltips,TTM_SETMAXTIPWIDTH,0,-1);
         reinterpret_cast<NMTTDISPINFOW*>(header)->lpszText=tip.data();
         return 0;
     }

@@ -93,10 +93,15 @@ static bool spaceMap(HWND parent,const Path& base) {
     const auto tail=view.spaceMarks.back();
     CHECK(tail.count>=2 && tail.row+tail.count==10);
     const auto& box=tail.rect;
-    const auto mark=view.spaceAt({(box.left+box.right)/2,(box.top+box.bottom)/2});
+    view.pointer={(box.left+box.right)/2,(box.top+box.bottom)/2};
+    const auto mark=view.spaceAt(view.pointer);
     CHECK(mark==&view.spaceMarks.back());
     view.trackSpace(mark->row,mark->count);
     CHECK(view.spaceHot==tail.row && view.spaceHotCount==tail.count);
+    NMTTDISPINFOW tooltip{};
+    tooltip.hdr.code=TTN_GETDISPINFOW;
+    view.notify(&tooltip.hdr);
+    CHECK(view.tip.starts_with(tail.groupName()) && view.tip.find(formatSize(tail.bytes))!=wstring::npos);
     view.trackSpace(mark->row);
     CHECK(view.spaceHotCount==1);
     view.selectSpace(*mark);
@@ -207,6 +212,8 @@ static bool spaceMap(HWND parent,const Path& base) {
     adaptive.tool=Tool::Space;
     adaptive.root=base;
     for (int i=0;i<50;++i) adaptive.rows.push_back({base/(L"Folder "+to_wstring(i)),{},1024});
+    const wstring longName=L".doubaowork-"+wstring(96,L'x');
+    adaptive.rows.front().path=base/longName;
     adaptive.total=50*1024;
     view.displaySpace(true);
     for (int dpi:{96,144,192}) {
@@ -217,6 +224,12 @@ static bool spaceMap(HWND parent,const Path& base) {
         view.layoutTool();
         const auto narrowCount=view.spaceMarks.size();
         CHECK(checkMap() && narrowCount>1 && narrowCount<50);
+        const auto& tile=view.spaceMarks.front().rect;
+        view.pointer={(tile.left+tile.right)/2,(tile.top+tile.bottom)/2};
+        view.trackSpace(0);
+        view.notify(&tooltip.hdr);
+        const wstring text=tooltip.lpszText;
+        CHECK(text.starts_with(longName) && text.find(L"1.0 KB")!=wstring::npos && text.ends_with(L"2.0%"));
         view.content={0,0,view.px(1150),view.px(1120)};
         view.layoutTool();
         CHECK(checkMap() && view.spaceMarks.size()==50);
