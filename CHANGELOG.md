@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.3
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.3/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Open a drive sooner after launch.** Clicking a drive in This PC during the startup animation takes you straight to its files. Wclar checks for slow network paths in the background.
+- **Scroll more smoothly in Details view.** With the default background, Wclar reuses rows already on screen and draws only the ones coming into view. It also restores selections and scroll positions more efficiently in large folders.
+- **Browse files from Disk usage.** Clicking a drive or folder in the sidebar opens its files. To change the scan location, use Drives or the path at the top of Disk usage.
+- **Reduce flicker in Settings.** The selection still slides in the sidebar. The new section appears immediately, and clicking the current section again leaves its contents in place.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **减少启动后首次打开磁盘时的卡顿**。启动动画尚未结束时，点击「此电脑」中的盘符即可直接进入目录。程序在后台检查响应较慢的网络路径。
+- **优化文件列表滚动**。使用默认背景时，滚动详情列表只需补绘新进入视野的行。返回大目录时，恢复选中项和滚动位置也更快。
+- **修复在「空间分析」中点击侧栏盘符会意外开始扫描的问题**。点击侧栏的盘符或文件夹会直接打开目录。要更换分析位置，请使用分析页的「切换盘符」或顶部路径栏。
+- **减少切换设置板块时的闪烁**。左侧选中框保留滑动动画，右侧内容直接显示。重复点击当前板块也不会重新绘制整页。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.1.2
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.2/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

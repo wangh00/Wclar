@@ -261,7 +261,7 @@ struct DialogPanel {
     Transition styleMotion;
     ListSnapshot cleanPanel,controlBuffer;
     ListSnapshot previousTheme;
-    BYTE themeOpacity=0,pageOpacity=0;
+    BYTE themeOpacity=0;
     int movingGroup=0;
     float previousChoice=0;
     struct IndexWork {
@@ -1056,13 +1056,12 @@ struct DialogPanel {
             readIndexUsage(IndexAction::Clear);
         }
         if (std::ranges::find(sections,id)!=std::end(sections) || id==ID_INDEX_CACHE || id==ID_INDEX_SKIP) {
+            if (page==id) return;
             saveIndexRules();
-            if (page!=id) {
-                const int old=sectionRow();
-                page=id;
-                paintPage();
-                moveChoice(ID_SETTINGS,old);
-            }
+            const int old=sectionRow();
+            page=id;
+            paintPage();
+            moveChoice(ID_SETTINGS,old);
             if (page==ID_INDEX_CACHE) readIndexUsage(IndexAction::Measure);
             if (page==ID_INDEX_SKIP) {
                 indexRules=owner.indexExclusions;
@@ -1165,7 +1164,6 @@ struct DialogPanel {
             if (id==ID_RESET_STYLE) {
                 KillTimer(dialog,4);
                 movingGroup=0;
-                pageOpacity=0;
                 previousTheme.reset();
                 owner.transparency=Window::defaultTransparency;
                 owner.accentIndex=0;
@@ -1282,7 +1280,6 @@ struct DialogPanel {
         styleMotion={animationTime(),owner.motionLevel==1?145:295,0};
         if (movingGroup) SetTimer(dialog,4,15,nullptr);
         if (!movingGroup) KillTimer(dialog,4);
-        pageOpacity=movingGroup==ID_SETTINGS?105:0;
         if (group==ID_SETTINGS && !changingTheme) {
             redrawRail(float(old),float(sectionRow()));
             return;
@@ -1310,19 +1307,8 @@ struct DialogPanel {
             RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
             return;
         }
+        if (group==ID_SETTINGS) return redrawRail(oldPosition,position(ID_SETTINGS,sectionRow()));
         const auto redraw=[&](int id) { InvalidateRect(GetDlgItem(dialog,id),nullptr,FALSE); };
-        if (group==ID_SETTINGS) {
-            const float current=position(ID_SETTINGS,sectionRow());
-            redrawRail(oldPosition,current);
-            // The glass fades in once, independent of the selection spring's overshoot.
-            const float fade=std::max(0.f,1-2*t);
-            const BYTE opacity=BYTE(105*fade*fade);
-            if (opacity==pageOpacity) return;
-            pageOpacity=opacity;
-            const auto body=pageBody();
-            RedrawWindow(dialog,&body,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
-            return;
-        }
         if (group==ID_SYSTEM) {
             for (int id:languages) redraw(id);
             return;
@@ -1342,14 +1328,6 @@ struct DialogPanel {
         BitBlt(dc,area.left,area.top,w,h,background,origin.x,origin.y,SRCCOPY);
         if (previousTheme.dc)
             GdiAlphaBlend(dc,area.left,area.top,w,h,previousTheme.dc,origin.x,origin.y,w,h,{AC_SRC_OVER,0,themeOpacity,0});
-        if (!pageOpacity || !cleanPanel.dc) return;
-        const auto body=pageBody();
-        const RECT source{origin.x,origin.y,origin.x+w,origin.y+h};
-        RECT part;
-        if (!IntersectRect(&part,&body,&source)) return;
-        const int width=part.right-part.left,height=part.bottom-part.top;
-        GdiAlphaBlend(dc,area.left+part.left-origin.x,area.top+part.top-origin.y,width,height,
-                      cleanPanel.dc,part.left-body.left,part.top-body.top,width,height,{AC_SRC_OVER,0,pageOpacity,0});
     }
 
     void drawSlider(const NMCUSTOMDRAW& draw) {

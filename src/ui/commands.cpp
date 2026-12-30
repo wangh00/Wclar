@@ -546,7 +546,7 @@ void Window::chooseMenu(Command source,int result,POINT point) {
     if (source==SyncFolders) return toolCommand(SyncFolders,result);
     if (source==SpaceDrives) {
         for (int i=0;i<int(drives.size());++i)
-            if (drives[i].path.native().front()==result) return command(DriveOpen,i);
+            if (drives[i].path.native().front()==result) return command(DriveSpace,i);
         return showError(hwnd,tr(Text::OfflineVolume));
     }
     if (source==QueueMenu) {
@@ -828,19 +828,18 @@ void Window::command(Command action,int index) {
     if (action==UsePane) return shellCommand(action);
     if (action==RecyclePage) return openShell();
     if (action>=ShellBack && action<=ShellRefresh) return shellCommand(action);
-    if (action==TreeOpen && tool==Tool::Space) return changeSpaceRoot(tree[index].path);
     if (action==TreeOpen) return navigate(tree[index].path);
     const bool knownFolder=action==Place && index>0 && size_t(index)<places.size();
     if (tool==Tool::Computer && (action==DriveOpen || knownFolder)) {
         if (!computerExpanded || (foldIndex==-1 && !opening)) toggleBranch(-1);
     }
-    if (action==DriveOpen) {
+    if (action==DriveOpen || action==DriveSpace) {
         const auto& drive=drives[index];
         if (drive.volume->ready && drive.volume->locked) {
             driveTarget=drive.path;
             return driveCommand(UnlockDrive);
         }
-        if (tool==Tool::Space) return changeSpaceRoot(drive.path);
+        if (action==DriveSpace) return changeSpaceRoot(drive.path);
         return navigate(drive.path);
     }
     if (action==Place) {

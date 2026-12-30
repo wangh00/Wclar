@@ -134,14 +134,24 @@ void Pane::rebuild(bool restore,vector<const Entry*>* filtered) {
     int top = -1, first = -1;
     if (restore && (!tab.selection.empty() || !tab.top.empty())) {
         auto remaining=tab.selection.size();
-        const auto selectedName=remaining==1 && !tab.searching() ? Path(*tab.selection.begin()).filename() : Path{};
+        const auto topName=tab.top.filename();
+        const auto selectedName=remaining==1?Path(*tab.selection.begin()).filename():Path{};
+        std::unordered_set<std::wstring_view> names;
+        if (remaining>1 && remaining<visible.size()) {
+            names.reserve(remaining);
+            for (const auto& path:tab.selection) {
+                const std::wstring_view full=path;
+                names.insert(full.substr(full.find_last_of(L"\\/")+1));
+            }
+        }
         for (int i = 0; i < static_cast<int>(visible.size()); ++i) {
             if (!remaining && (tab.top.empty() || top>=0)) break;
-            if (!visible[i]->folder) continue;
-            if (!selectedName.empty() && tab.top.empty() && visible[i]->name!=selectedName.native()) continue;
-            const auto path = visible[i]->path();
-            if (path == tab.top) top = i;
-            if (!tab.selection.contains(path.native())) continue;
+            const auto& row=*visible[i];
+            if (!row.folder) continue;
+            if (top<0 && row.name==topName.native() && row.path()==tab.top) top=i;
+            if (!remaining || (!selectedName.empty() && row.name!=selectedName.native())) continue;
+            if (!names.empty() && !names.contains(row.name)) continue;
+            if (!tab.selection.contains(row.path().native())) continue;
             --remaining;
             const UINT state = LVIS_SELECTED | (first < 0 ? LVIS_FOCUSED : 0);
             ListView_SetItemState(list, i, state, state);

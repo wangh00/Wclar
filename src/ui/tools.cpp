@@ -152,6 +152,7 @@ void Window::showTool(Tool next,Path left,Path right) {
     }
     if (tool==Tool::Computer && next==Tool::Browse) {
         KillTimer(hwnd,35);
+        if (launchMotion.duration) finishLaunch(true);
         pressMotion={};
     }
     if (tool==Tool::Shell) closeShell();

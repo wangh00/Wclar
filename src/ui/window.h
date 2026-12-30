@@ -791,6 +791,7 @@ struct Window {
     Transition rowMotion,scrollMotion,wheelMotion,tabSizeMotion,dragMotion,paneMotion,imageMotion;
     int scrollFrom=0,scrollTo=0,wheelDistance=0;
     float wheelRemainder=0;
+    int wheelFirst=0,wheelEnd=0,wheelRowHeight=0,wheelRowTop=0;
     int wheelOffset() const;
     bool scrollTree=false;
     int tabChange=-1,tabSide=0,dragPrevious=-1;
@@ -806,7 +807,7 @@ struct Window {
     bool firstFrame=true;
     BYTE launchOpacity=0;
     POINT launchPosition{};
-    void finishLaunch();
+    void finishLaunch(bool navigating=false);
     int foldIndex=-2, foldCount=0, pathSide=0;
     bool opening=false;
     float foldFrom=0;

@@ -223,10 +223,16 @@ bool launch(const Path& path,const Tab* detached) {
     return true;
 }
 
-void Window::finishLaunch() {
+void Window::finishLaunch(bool navigating) {
     launchMotion={};
     SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA);
     SetWindowLongPtrW(hwnd,GWL_EXSTYLE,GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&~WS_EX_LAYERED);
+    if (navigating) {
+        // The incoming directory layout invalidates the whole window.
+        SetWindowPos(hwnd,nullptr,launchPosition.x,launchPosition.y,0,0,
+                     SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOREDRAW);
+        return;
+    }
     RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME|RDW_UPDATENOW);
 }
 

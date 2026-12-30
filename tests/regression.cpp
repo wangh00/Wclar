@@ -361,6 +361,20 @@ static bool spaceMap(HWND parent,const Path& base) {
     view.toolCommand(ShowTool,int(Tool::Space));
     CHECK(view.report==completed && view.report->root==root && view.cachedSpace);
     CHECK(view.tab().path==base.root_path());
+    view.drives.push_back({base,std::make_shared<Volume>()});
+    view.chooseMenu(SpaceDrives,base.native().front(),{});
+    CHECK(view.tool==Tool::Space && view.report->root==base && view.tab().path==base.root_path());
+    view.tree.push_back({root});
+    view.command(TreeOpen,0);
+    CHECK(view.tool==Tool::Browse && view.tab().path==root && !view.report && !view.scanning);
+    view.showTool(Tool::Space);
+    view.command(DriveOpen,0);
+    CHECK(view.tool==Tool::Browse && view.tab().path==base && !view.report && !view.scanning);
+    view.showTool(Tool::Space);
+    CHECK(view.report==completed && view.report->root==root);
+    view.command(SpaceCrumb,1);
+    CHECK(view.tool==Tool::Space && view.report->root==base);
+    view.changeSpaceRoot(root);
     DestroyWindow(view.pane().list);
     view.pane().list=nullptr;
     const auto waitForScan=[&] {
@@ -695,7 +709,10 @@ static bool firstDirectory(const Path& base) {
     pane.address=CreateWindowW(WC_EDITW,L"",WS_CHILD,0,0,0,0,view.hwnd,nullptr,nullptr,nullptr);
     pane.filter=CreateWindowW(WC_EDITW,L"",WS_CHILD,0,0,0,0,view.hwnd,nullptr,nullptr,nullptr);
     pane.empty=CreateWindowW(WC_STATICW,L"",WS_CHILD,0,0,0,0,view.hwnd,nullptr,nullptr,nullptr);
+    view.launchMotion.duration=320;
     view.message(WM_TIMER,35,0);
+    CHECK(view.launchMotion.duration==320);
+    view.launchMotion={};
     CHECK(view.tool==Tool::Computer && !pane.scan && !pane.addressReady);
     for (auto control:{pane.list,pane.address,pane.filter,pane.empty}) {
         RECT r{};
@@ -748,6 +765,17 @@ static bool firstDirectory(const Path& base) {
     CHECK(!pane.pendingFilter && pane.visible.size()==1 && pane.visible.front()->name==L"19999.txt");
     filter(L"");
     CHECK(pane.visible.size()==pane.order.size());
+
+    const auto other=std::make_shared<const Path>(base/L"other");
+    auto& duplicate=pane.scan->storage.emplace_back();
+    duplicate.emplace_back(L"a.txt",other,FILETIME{},0,FILE_ATTRIBUTE_NORMAL);
+    pane.order.insert(pane.order.begin()+500,&duplicate.front());
+    view.tab().top=duplicate.front().path();
+    view.tab().selection={view.tab().top.native(),pane.order.back()->path().native()};
+    pane.rebuild(true);
+    CHECK(pane.firstVisible()==500 && ListView_GetSelectedCount(pane.list)==2);
+    CHECK(ListView_GetNextItem(pane.list,-1,LVNI_SELECTED)==500);
+    CHECK(ListView_GetNextItem(pane.list,500,LVNI_SELECTED)==int(pane.order.size())-1);
 
     view.showTool(Tool::TextDiff);
     const auto route=[](HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data)->LRESULT {

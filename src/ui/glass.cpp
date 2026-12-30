@@ -698,6 +698,10 @@ void ListSnapshot::allocate(HDC source,RECT size) {
     const auto bitmap=CreateCompatibleBitmap(source,area.right,area.bottom);
     if (!bitmap) return;
     dc=CreateCompatibleDC(source);
+    if (!dc) {
+        DeleteObject(bitmap);
+        return;
+    }
     SelectObject(dc,bitmap);
 }
 
@@ -752,8 +756,64 @@ static void paintListTransition(Window& window,HWND list) {
         return;
     }
     auto& frame=window.listFrame.dc;
-    const bool details=!old.dc && !window.wheelMotion.duration && !window.wallpaper &&
-                       ListView_GetView(list)==LV_VIEW_DETAILS;
+    const bool scrolling=window.wheelMotion.duration!=0;
+    const bool details=!old.dc && !window.wallpaper && ListView_GetView(list)==LV_VIEW_DETAILS;
+    const int width=area.right;
+    const auto drawRows=[&](int first,int end,int slots,int rowHeight) {
+        NMLVCUSTOMDRAW drawing{};
+        auto& paint=drawing.nmcd;
+        paint.hdr.hwndFrom=list;
+        paint.hdr.idFrom=GetDlgCtrlID(list);
+        paint.hdc=frame;
+        paint.dwDrawStage=CDDS_PREPAINT;
+        window.styleRows(drawing);
+        paint.dwDrawStage=CDDS_ITEMPREPAINT;
+        const int count=ListView_GetItemCount(list);
+        for (int i=first;i<end;++i) {
+            if (slots && i>=window.wheelFirst && i<window.wheelEnd) continue;
+            if (slots) {
+                const int y=i%slots*rowHeight;
+                fill(frame,{0,y,width,y+rowHeight},white);
+            }
+            if (i>=count || !ListView_GetItemRect(list,i,&paint.rc,LVIR_BOUNDS)) continue;
+            if (!slots && paint.rc.top>=area.bottom) break;
+            if (slots) SetViewportOrgEx(frame,0,i%slots*rowHeight-paint.rc.top,nullptr);
+            paint.dwItemSpec=i;
+            window.styleRows(drawing);
+            if (slots) SetViewportOrgEx(frame,0,0,nullptr);
+        }
+    };
+    if (scrolling && details) {
+        // 每行按索引循环使用同一块位图，滚动时只补绘进入视口的行。
+        const int top=ListView_GetTopIndex(list);
+        const int rowHeight=window.wheelRowHeight;
+        const int height=area.bottom-area.top;
+        const int slots=height/rowHeight+2;
+        const int pixels=slots*rowHeight;
+        const auto start=std::max(0LL,1LL*top*rowHeight+area.top-window.wheelRowTop-window.wheelOffset());
+        const int first=int(start/rowHeight);
+        const int end=int((start+height+rowHeight-1)/rowHeight);
+        if (!frame) {
+            window.listFrame.allocate(dc,{0,0,width,pixels});
+            if (!frame) {
+                EndPaint(list,&ps);
+                window.endListMotion();
+                return;
+            }
+            window.wheelFirst=window.wheelEnd=0;
+        }
+        if (first<window.wheelFirst || end>window.wheelEnd) {
+            drawRows(first,end,slots,rowHeight);
+            window.wheelFirst=first;
+            window.wheelEnd=end;
+        }
+        const int offset=int(start%pixels);
+        const int span=std::min(height,pixels-offset);
+        BitBlt(dc,0,area.top,width,span,frame,0,offset,SRCCOPY);
+        if (span<height) BitBlt(dc,0,area.top+span,width,height-span,frame,0,0,SRCCOPY);
+        EndPaint(list,&ps);
+        return;
+    }
     if (details) {
         RECT last{};
         int bottom=area.bottom;
@@ -774,26 +834,9 @@ static void paintListTransition(Window& window,HWND list) {
         }
         fill(frame,area,white);
         if (!details) DefSubclassProc(list,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(frame),PRF_CLIENT);
-        if (details) {
-            // 详情行已完全自绘，直接绘入快照，省去列表控件的第二层缓冲。
-            NMLVCUSTOMDRAW drawing{};
-            auto& paint=drawing.nmcd;
-            paint.hdr.hwndFrom=list;
-            paint.hdr.idFrom=GetDlgCtrlID(list);
-            paint.hdc=frame;
-            paint.dwDrawStage=CDDS_PREPAINT;
-            window.styleRows(drawing);
-            paint.dwDrawStage=CDDS_ITEMPREPAINT;
-            const int count=ListView_GetItemCount(list);
-            for (int i=ListView_GetTopIndex(list);i<count;++i) {
-                if (!ListView_GetItemRect(list,i,&paint.rc,LVIR_BOUNDS) || paint.rc.top>=area.bottom) break;
-                paint.dwItemSpec=i;
-                window.styleRows(drawing);
-            }
-        }
+        if (details) drawRows(ListView_GetTopIndex(list),ListView_GetItemCount(list),0,0);
     }
-    const bool scrolling=window.wheelMotion.duration!=0;
-    const int width=area.right,height=area.bottom-area.top;
+    const int height=area.bottom-area.top;
     const float remaining=1-window.reveal.value;
     const int shift=window.slideDirection*int(std::round(window.px(30)*remaining));
     const BYTE opacity=BYTE(255-std::round((old.dc?255:65)*remaining));
@@ -920,7 +963,7 @@ static LRESULT CALLBACK listProcedure(HWND list,UINT msg,WPARAM w,LPARAM l,UINT_
             if (lines!=WHEEL_PAGESCROLL && page>1) {
                 const int first=ListView_GetTopIndex(list);
                 RECT row;
-                if (!ListView_GetItemRect(list,first,&row,LVIR_BOUNDS)) return 0;
+                if (!ListView_GetItemRect(list,first,&row,LVIR_BOUNDS) || row.bottom<=row.top) return 0;
                 const int height=row.bottom-row.top;
                 const bool continuing=window.enteringList==list && window.wheelMotion.duration;
                 const float previous=continuing?window.wheelRemainder:0;
@@ -933,16 +976,20 @@ static LRESULT CALLBACK listProcedure(HWND list,UINT msg,WPARAM w,LPARAM l,UINT_
                 window.enteringList=nullptr;
                 window.wheelMotion={};
                 window.wheelRemainder=0;
-                window.previousList.capture(list);
-                if (steps) {
+                if (window.wallpaper) {
+                    window.previousList.capture(list);
                     window.clearListFrame();
-                    ListView_Scroll(list,0,steps*height);
                 }
-                const auto distance=(ListView_GetTopIndex(list)-first)*height+pending;
-                if (window.previousList.dc && distance && std::abs(distance)<page*height) {
+                if (steps) ListView_Scroll(list,0,steps*height);
+                const int top=ListView_GetTopIndex(list);
+                const int distance=(top-first)*height+pending;
+                const bool canSlide=!window.wallpaper || (window.previousList.dc && std::abs(distance)<page*height);
+                if (distance && canSlide) {
                     window.enteringList=list;
-                    window.wheelDistance=distance;
-                    if (precise && ListView_GetTopIndex(list)==first+steps)
+                    window.wheelRowHeight=height;
+                    window.wheelRowTop=row.top;
+                    window.wheelDistance=std::clamp(distance,-page*height,page*height);
+                    if (precise && top==first+steps)
                         window.wheelRemainder=steps*height-pixels;
                     window.play(window.wheelMotion,precise?58:145);
                 }
@@ -1014,8 +1061,10 @@ static LRESULT CALLBACK listProcedure(HWND list,UINT msg,WPARAM w,LPARAM l,UINT_
     if ((msg==WM_SIZE || msg==WM_MOUSEWHEEL || msg==WM_VSCROLL || msg==LVM_ENSUREVISIBLE || msg==LVM_SCROLL) &&
         (list==window.panes[0].list || list==window.panes[1].list))
         window.scheduleSizes(list==window.panes[1].list);
-    if (window.enteringList==list && window.wheelMotion.duration && msg==LVM_SETITEMCOUNT) window.endListMotion();
-    if (window.enteringList==list && (window.reveal.duration || window.previousList.dc)) {
+    if (window.enteringList==list && window.wheelMotion.duration &&
+        (msg==LVM_SETITEMCOUNT || msg==LVM_SETIMAGELIST || msg==WM_SETFONT))
+        window.endListMotion();
+    if (window.enteringList==list && (window.reveal.duration || window.wheelMotion.duration || window.previousList.dc)) {
         if (msg==LVM_SETITEMCOUNT || msg==LVM_SETITEMSTATE || msg==LVM_REDRAWITEMS || msg==WM_SIZE ||
             msg==LVM_ENSUREVISIBLE || msg==WM_SETFONT)
             window.clearListFrame();
@@ -1196,13 +1245,14 @@ void Window::tick() {
         if (motion==&wheelMotion) {
             if (!motion->duration && animate && std::abs(wheelRemainder)>=1) {
                 wheelDistance=int(std::round(wheelRemainder));
-                const int height=px(compact?24:36);
-                if (std::abs(wheelDistance)>height/2) {
-                    const int shift=wheelDistance>0?-height:height;
+                if (std::abs(wheelDistance)>wheelRowHeight/2) {
+                    const int shift=wheelDistance>0?-wheelRowHeight:wheelRowHeight;
                     const auto list=enteringList;
                     enteringList=nullptr;
-                    previousList.capture(list);
-                    clearListFrame();
+                    if (wallpaper) {
+                        previousList.capture(list);
+                        clearListFrame();
+                    }
                     ListView_Scroll(list,0,shift);
                     enteringList=list;
                     wheelDistance+=shift;

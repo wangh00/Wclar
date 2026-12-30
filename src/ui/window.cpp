@@ -199,7 +199,7 @@ void Window::create(const Path& initial,const Tab* detached) {
     resume=false;
     if (!browse) {
         showTool(Tool::Computer);
-        SetTimer(hwnd,35,animate?380:50,nullptr);
+        SetTimer(hwnd,35,16,nullptr);
     }
     if (browse) {
         if (liveWindows.size()>1) refreshDrives();
@@ -1239,8 +1239,7 @@ void Window::start(int side, bool rebuildIndex, std::shared_ptr<Scan> previousSc
             }
         }
         if (isRemote(t.path)) std::thread(remoteDirectory,hwnd,side,p.scan,t.path,hidden,t.sort,t.descending).detach();
-        if (!t.recursive && !isRemote(t.path) && (PathIsUNCW(t.path.c_str()) || PathIsNetworkPathW(t.path.c_str())))
-            SetTimer(hwnd,103+side,400,nullptr);
+        if (!t.recursive && !isRemote(t.path)) SetTimer(hwnd,103+side,400,nullptr);
         if (!isRemote(t.path)) std::thread(readDirectory,hwnd,side,p.scan,t.path,hidden,t.sort,t.descending,t.recursive,t.query,t.downloads).detach();
     }
     syncing = true;
@@ -2465,6 +2464,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             }
             if (!p.visible.empty() || !p.loading) {
                 KillTimer(hwnd,40+w);
+                KillTimer(hwnd,103+w);
                 InvalidateRect(hwnd,&p.addressBox,FALSE);
                 if (p.entering && (!dual || int(w)==active)) enterList(p.list,p.returning);
                 if (p.entering && dual && int(w)!=active && enteringList==p.list) endListMotion();
@@ -2596,7 +2596,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         if (w==35) {
             KillTimer(hwnd,w);
             // 启动首帧之后仅排布隐藏控件，不切换页面或启动目录扫描。
-            if (tool==Tool::Computer && !panes[0].width && !IsIconic(hwnd) && !launchMotion.duration)
+            if (tool==Tool::Computer && !panes[0].width && !IsIconic(hwnd))
                 layout(Layout::Prepare);
             return 0;
         }
@@ -2657,6 +2657,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             auto& p=panes[side];
             if (!p.scan || !p.loading || !p.visible.empty()) return 0;
             std::thread([scan=p.scan,path=p.current().path,window=hwnd,side] {
+                if (!PathIsUNCW(path.c_str()) && !PathIsNetworkPathW(path.c_str())) return;
                 if (smbUnreachable(path) && !scan->stopSearch) {
                     scan->unreachable=true;
                     PostMessageW(window,DirectoryReady,side,0);
