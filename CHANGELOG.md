@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.1.0
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.0/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Compare text side by side.** Edit or paste into either pane, see changes within each line and jump between differences. Use byte mode to inspect offsets and hexadecimal values.
+- **Compare JSON by field.** The optional JSON view ignores formatting and object key order, preserves array order and lets you copy the path of a changed field.
+- **Review and apply changes.** Apply a change or a whole block in either direction, undo edits and save a separate copy. Export differences as HTML or plain text, or create a unified diff for supported inputs.
+- **Inspect large text files.** Review a read-only preview, then press F5 to scan the full files in the background and jump between changed sections.
+- **Explore disk usage.** Open the Other group on the map to inspect smaller items and follow the selection in the list.
+- **Open drives faster from This PC.** Wclar prepares the hidden file list after startup and draws file rows before the rest of the view.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **双栏编辑与行内高亮**。可直接输入、粘贴或打开文件，逐处跳转到修改的字符。切换到「逐字节」可查看字节偏移和十六进制值。
+- **按字段对比 JSON**。可选的 JSON 模式忽略排版和对象字段顺序，保留数组顺序，支持复制差异字段的路径。
+- **合并与导出差异**。可以向左或向右应用单处修改或整个差异块，支持撤销和另存。可导出 HTML、文本报告，符合条件的文本还可生成统一差异补丁。
+- **分段查看大文本**。打开大文件后先显示只读预览，按 F5 在后台扫描全文，再跳转到有差异的段落。
+- **展开空间分析地图中的小项目**。打开「其他」分组即可逐层查看占用较小的项目，列表同步显示选中项。
+- **加快从「此电脑」首次打开盘符的速度**。启动后空闲时预排文件列表，进入目录时优先绘制文件行。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.0.9
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.0.9/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

@@ -554,6 +554,7 @@ void Window::loadSettings(bool refreshSettings) {
                (config.GetNamedBoolean(L"showProtected",false)?2u:0u);
         extensions=config.GetNamedBoolean(L"extensions");
         compact=config.GetNamedBoolean(L"compact");
+        diffSettings.restore(unsigned(std::clamp(config.GetNamedNumber(L"diffOptions",0),0.,65535.)));
         theme=std::clamp(int(config.GetNamedNumber(L"theme",0)),0,2);
         const auto presets=[&](LPCWSTR key,Presets& items,size_t fields) {
             items.clear();
@@ -817,6 +818,7 @@ void Window::saveSettings(std::wstring_view key,const wstring& name,const std::f
         flag(L"showProtected",hidden&2);
         flag(L"extensions",extensions);
         flag(L"compact",compact);
+        if (key==L"diffOptions") config.SetNamedValue(key,JsonValue::CreateNumberValue(diffSettings.flags()));
         flag(L"checkItems",checkItems);
         if (key==L"reopenWindows" || key==L"startupSpace") {
             config.SetNamedValue(L"reopenWindows",JsonValue::CreateBooleanValue(reopenWindows));

@@ -87,12 +87,12 @@ struct TextReader {
     bool first=true,wide=false,swap=false,utf8=false;
     TextReader(const Path& path,Bytes size):file(path,std::ios::binary),remaining(size) {}
     explicit TextReader(const Entry& entry):TextReader(entry.path(),entry.size) {}
-    Text next(UINT encoding=0);
+    Text next(UINT encoding=0,TextComparison::File* source=nullptr,bool chunked=false);
 };
 
-Text TextReader::next(UINT encoding) {
+Text TextReader::next(UINT encoding,TextComparison::File* source,bool chunked) {
     if (!file) return Text::ReadError;
-    raw.resize(size_t(std::min<Bytes>(remaining,256*1024)));
+    raw.resize(size_t(source && !chunked?remaining:std::min<Bytes>(remaining,256*1024)));
     if (!file.read(raw.data(),raw.size())) return Text::ReadError;
     if (raw.empty()) return Text::EmptyFile;
     remaining-=raw.size();
@@ -119,6 +119,11 @@ Text TextReader::next(UINT encoding) {
         wide=true;
         swap=even>odd;
     }
+    if (source) {
+        source->bytes=raw;
+        source->bom=first && utf8?3:(le || be?2:0);
+        if (wide) source->code=swap?1201:1200;
+    }
     int carry=0;
     if (wide) {
         const size_t skip=le || be?2:0;
@@ -135,12 +140,16 @@ Text TextReader::next(UINT encoding) {
         if (raw.empty()) return Text::EmptyFile;
         text.resize(raw.size());
         const auto decodeText=[&](UINT code,int length) {
+            if (source) source->code=code;
             return MultiByteToWideChar(code,MB_ERR_INVALID_CHARS,raw.data(),length,text.data(),int(text.size()));
         };
         const int length=int(raw.size());
         int count=decodeText(encoding?encoding:CP_UTF8,length);
         if (encoding && !count && truncated) {
-            for (int tail=1;!count && tail<=3;++tail) count=decodeText(encoding,length-tail);
+            for (int tail=1;!count && tail<=3 && tail<length;++tail) {
+                count=decodeText(encoding,length-tail);
+                if (count) carry=tail;
+            }
         }
         if (encoding && !count) return Text::ReadError;
         if (!count && truncated) {
@@ -169,6 +178,7 @@ Text TextReader::next(UINT encoding) {
     }
     first=false;
     if (carry) {
+        if (source) source->bytes.resize(source->bytes.size()-carry);
         file.seekg(-carry,std::ios::cur);
         remaining+=carry;
     }
@@ -181,6 +191,199 @@ Text TextReader::next(UINT encoding) {
     return controls*50>text.size()?Text::BinaryFile:Text::Completed;
 }
 
+Text Analysis::comparePages() {
+    const Path* paths[]{&root,&right};
+    const auto& rules=text->options;
+    auto sources=files;
+    for (int side=0;side<2;++side) {
+        if (!inputs[side] || !paths[side]->empty() || !files[side]) continue;
+        const auto& format=files[side];
+        auto bytes=TextComparison::encode(*inputs[side],format.get());
+        sources[side].reset();
+        if (bytes) sources[side]=std::make_shared<TextComparison::File>(
+            std::move(*bytes),format->code,format->bom);
+    }
+    if (!book) {
+        auto index=std::make_shared<DiffBook>();
+        index->preview=previewLarge || !hasText(0) || !hasText(1);
+        std::optional<TextReader> readers[2];
+        for (int side=0;side<2;++side) {
+            if (!hasText(side) || inputs[side]) continue;
+            WIN32_FILE_ATTRIBUTE_DATA info{};
+            if (!GetFileAttributesExW(paths[side]->c_str(),GetFileExInfoStandard,&info)) return Text::ReadError;
+            if (info.dwFileAttributes&(FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN))
+                return Text::DownloadFirst;
+            readers[side].emplace(*paths[side],(Bytes(info.nFileSizeHigh)<<32)+info.nFileSizeLow);
+            if (!readers[side]->file) return Text::ReadError;
+        }
+        // Retain only file positions and the changed page numbers, never the decoded file.
+        DiffBook::Start pos{};
+        index->starts.push_back(pos);
+        constexpr size_t span=64*1024;
+        wstring buffer[2];
+        std::string raw[2];
+        size_t consumed[2]{},bytesUsed[2]{};
+        int bom[2]{};
+        const auto key=[&](std::wstring_view value) {
+            wstring normalized;
+            normalized.reserve(value.size());
+            for (size_t from=0;from<value.size();) {
+                const auto stop=value.find_first_of(L"\r\n",from);
+                auto row=value.substr(from,stop-from);
+                const auto end=stop==value.npos?value.size():stop+1+(value[stop]==L'\r' && stop+1<value.size() && value[stop+1]==L'\n');
+                from=end;
+                if (rules.ignoreBlank && row.find_first_not_of(L" \t")==row.npos) continue;
+                if (rules.ignoreTrailing) row=row.substr(0,row.find_last_not_of(L" \t")+1);
+                for (const auto c:row) if (!rules.ignoreSpace || !iswspace(c)) normalized+=c;
+                if (stop!=value.npos) normalized+=rules.compareEol?value.substr(stop,end-stop):std::wstring_view(L"\n");
+            }
+            if (rules.ignoreCase) CharLowerBuffW(normalized.data(),DWORD(normalized.size()));
+            return normalized;
+        };
+        while (!cancelled) {
+            std::wstring_view data[2];
+            std::string_view bytes[2];
+            size_t cuts[2]{};
+            int pageLines[2]{};
+            for (int side=0;side<2;++side) {
+                if (!hasText(side)) continue;
+                if (inputs[side]) {
+                    data[side]=std::wstring_view(*inputs[side]).substr(pos[side].unit);
+                    if (sources[side]) {
+                        index->code[side]=sources[side]->code;
+                        if (!pos[side].raw) bom[side]=sources[side]->bom;
+                        bytes[side]=std::string_view(sources[side]->bytes).substr(pos[side].raw);
+                    }
+                }
+                if (readers[side]) {
+                    auto& reader=*readers[side];
+                    if (reader.remaining && buffer[side].size()-consumed[side]<span+4096) {
+                        buffer[side].erase(0,consumed[side]);
+                        raw[side].erase(0,bytesUsed[side]);
+                        consumed[side]=bytesUsed[side]=0;
+                        TextComparison::File chunk;
+                        const auto status=reader.next(reader.first?0:index->code[side],&chunk,true);
+                        if (status!=Text::Completed && status!=Text::EmptyFile) return status;
+                        if (reader.wide && chunk.bytes.size()%2) return Text::DiffBinary;
+                        if (!pos[side].raw) bom[side]=chunk.bom;
+                        index->code[side]=chunk.code;
+                        buffer[side]+=reader.text;
+                        raw[side]+=chunk.bytes;
+                    }
+                    data[side]=std::wstring_view(buffer[side]).substr(consumed[side]);
+                    bytes[side]=std::string_view(raw[side]).substr(bytesUsed[side]);
+                }
+                const auto value=data[side];
+                const auto limit=std::min(span,value.size());
+                size_t last=0;
+                int lines=0;
+                for (size_t i=0;i<limit;++i) {
+                    if (value[i]!=L'\r' && value[i]!=L'\n') continue;
+                    if (value[i]==L'\r' && i+1<value.size() && value[i+1]==L'\n') ++i;
+                    last=i+1;
+                    if (++lines==2048) break;
+                }
+                pageLines[side]=lines;
+                cuts[side]=last && (lines==2048 || limit<value.size())?last:limit;
+                if (cuts[side] && IS_HIGH_SURROGATE(value[cuts[side]-1])) --cuts[side];
+            }
+            if (!cuts[0] && !cuts[1] && index->starts.size()>1) break;
+            if (pageLines[0] && pageLines[1] && pageLines[0]!=pageLines[1] &&
+                (cuts[0]<data[0].size() || cuts[1]<data[1].size())) {
+                const int side=pageLines[1]>pageLines[0];
+                const auto value=data[side];
+                size_t at=0;
+                for (int i=0;i<pageLines[!side];++i) {
+                    at=value.find_first_of(L"\r\n",at)+1;
+                    if (value[at-1]==L'\r' && at<value.size() && value[at]==L'\n') ++at;
+                }
+                cuts[side]=at;
+            }
+            // Resynchronise nearby boundaries after an insertion instead of shifting every later page.
+            if (cuts[0]>=64 && cuts[1]>=64 && cuts[0]<data[0].size() && cuts[1]<data[1].size()) {
+                const auto width=std::min({cuts[0],cuts[1],size_t(512)});
+                for (int side=0;side<2;++side) {
+                    const auto anchor=data[side].substr(cuts[side]-width,width);
+                    if (anchor==data[!side].substr(cuts[!side]-width,width)) break;
+                    const auto start=cuts[!side]>4096?cuts[!side]-4096:0;
+                    const auto region=data[!side].substr(start,cuts[!side]-start+4096);
+                    const auto match=region.find(anchor);
+                    if (match==region.npos || region.find(anchor,match+1)!=region.npos) continue;
+                    const auto end=start+match+width;
+                    if (end<data[!side].size() && data[!side][end-1]==L'\r' && data[!side][end]==L'\n') continue;
+                    cuts[!side]=end;
+                    break;
+                }
+            }
+            std::string encoded[2];
+            for (int side=0;side<2;++side) {
+                data[side]=data[side].substr(0,cuts[side]);
+                const auto value=data[side];
+                const auto code=index->code[side];
+                const int length=code==1200 || code==1201?int(value.size()*2):
+                    WideCharToMultiByte(code,0,value.data(),int(value.size()),nullptr,0,nullptr,nullptr);
+                const auto count=length+bom[side];
+                if (inputs[side] && !sources[side] && rules.mode==DiffMode::Bytes) {
+                    encoded[side]=winrt::to_string(value);
+                    bytes[side]=encoded[side];
+                }
+                bytes[side]=bytes[side].substr(0,count);
+                consumed[side]+=value.size();
+                bytesUsed[side]+=count;
+                pos[side].unit+=value.size();
+                pos[side].raw+=count;
+                bom[side]=0;
+                for (size_t i=0;i<value.size();++i) {
+                    if (value[i]==L'\r' || value[i]==L'\n') {
+                        pos[side].line+=value[i]!=L'\r' || i+1==value.size() || value[i+1]!=L'\n';
+                        pos[side].column=0;
+                        continue;
+                    }
+                    pos[side].column+=!IS_LOW_SURROGATE(value[i]);
+                }
+            }
+            const bool different=rules.mode==DiffMode::Bytes?bytes[0]!=bytes[1]:
+                data[0]!=data[1] && key(data[0])!=key(data[1]);
+            if (different) index->changed.push_back(index->count());
+            index->starts.push_back(pos);
+            scanned=pos[0].raw+pos[1].raw;
+            if (index->preview || (!cuts[0] && !cuts[1])) break;
+        }
+        if (cancelled) return Text::Completed;
+        page=index->changed.empty()?0:index->changed.front();
+        book=std::move(index);
+    }
+    for (int side=0;side<2 && !cancelled;++side) {
+        if (!hasText(side)) continue;
+        const auto& start=book->starts[page][side];
+        const auto& end=book->starts[page+1][side];
+        auto file=std::make_shared<TextComparison::File>();
+        file->code=book->code[side];
+        auto value=std::make_shared<wstring>();
+        if (inputs[side]) {
+            *value=inputs[side]->substr(start.unit,end.unit-start.unit);
+            if (sources[side]) {
+                file->bytes=sources[side]->bytes.substr(start.raw,end.raw-start.raw);
+                if (!start.raw) file->bom=sources[side]->bom;
+            }
+            if (!sources[side]) file->bytes=winrt::to_string(*value);
+        }
+        if (!inputs[side] && end.raw>start.raw) {
+            TextReader reader(*paths[side],end.raw-start.raw);
+            reader.file.seekg(start.raw);
+            reader.first=start.raw==0;
+            const auto status=reader.next(file->code,file.get());
+            if (status!=Text::Completed && status!=Text::EmptyFile) return status;
+            *value=std::move(reader.text);
+        }
+        text->content[side]=value;
+        text->files[side]=file;
+        const auto status=text->split(side,*value,cancelled);
+        if (status!=Text::Completed) return status;
+    }
+    return Text::Completed;
+}
+
 Text TextComparison::read(int side,const Path& path,const std::atomic_bool& cancelled) {
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))
@@ -188,24 +391,36 @@ Text TextComparison::read(int side,const Path& path,const std::atomic_bool& canc
     if (info.dwFileAttributes&(FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN))
         return Text::DownloadFirst;
     const Bytes size=(Bytes(info.nFileSizeHigh)<<32)+info.nFileSizeLow;
-    if (size>8*1024*1024) return Text::DiffLimit;
+    if (size>maxBytes) return Text::DiffLimit;
     TextReader reader(path,size);
     if (!reader.file) return Text::ReadError;
-    auto& value=content[side];
+    auto value=std::make_shared<wstring>();
+    auto source=std::make_shared<File>();
     while (reader.remaining && !cancelled) {
-        const auto status=reader.next();
+        const auto status=reader.next(0,source.get());
         if (status==Text::EmptyFile) break;
         if (status==Text::BinaryFile || (reader.wide && size%2)) return Text::DiffBinary;
         if (status!=Text::Completed) return status;
-        value+=reader.text;
+        *value+=reader.text;
     }
+    const auto status=options.mode==DiffMode::Json?Text::Completed:split(side,*value,cancelled);
+    if (status==Text::Completed) {
+        content[side]=std::move(value);
+        files[side]=std::move(source);
+    }
+    return status;
+}
+
+Text TextComparison::split(int side,std::wstring_view value,const std::atomic_bool& cancelled) {
     if (cancelled || value.empty()) return Text::Completed;
     size_t start=0;
-    for (size_t i=0;i<=value.size();++i) {
+    for (size_t i=0;i<=value.size() && !cancelled;++i) {
         if (i!=value.size() && value[i]!=L'\r' && value[i]!=L'\n') continue;
-        if (lines[side].size()>=200000) return Text::DiffLimit;
+        if (lines[side].size()>=200000 || i-start>512*1024) return Text::DiffLimit;
         lines[side].emplace_back(value.data()+start,i-start);
-        if (i+1<value.size() && value[i]==L'\r' && value[i+1]==L'\n') ++i;
+        const bool crlf=i+1<value.size() && value[i]==L'\r' && value[i+1]==L'\n';
+        endings[side].push_back(i==value.size()?0:crlf?2:value[i]==L'\r'?3:1);
+        if (crlf) ++i;
         start=i+1;
     }
     return Text::Completed;

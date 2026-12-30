@@ -249,7 +249,7 @@ void Window::frostBackdrop(HDC dc,RECT area) {
     }
 }
 
-void Window::glass(HDC dc,RECT rect,Material style,float opacity) {
+void Window::glass(HDC dc,RECT rect,Material style,float opacity,int cornerRadius) {
     if (IsRectEmpty(&rect) || opacity<=0) return;
     if (surface && style!=Material::Panel && style!=Material::Frame) {
         const int margin=px(6);
@@ -270,7 +270,7 @@ void Window::glass(HDC dc,RECT rect,Material style,float opacity) {
     const float radius=panelLayer || card?float(px(21)):std::min(width,height)*(input || focus?.42f:.5f);
     if (hoverLayer || focus || input || panelLayer || menuHighlight || frame || !surface) {
         const float x=rect.left+.5f,y=rect.top+.5f,w=width-1,h=height-1;
-        const float outlineRadius=frame?float(px(frameRadius)):radius;
+        const float outlineRadius=cornerRadius?float(cornerRadius):frame?float(px(frameRadius)):radius;
         const float d=menuHighlight?float(px(26)):2*outlineRadius-1;
         Graphics g(dc);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -1184,8 +1184,12 @@ void Window::tick() {
                 finishLaunch();
                 continue;
             }
-            const float fade=std::max(0.f,1-t*1.35f);
-            SetLayeredWindowAttributes(hwnd,0,BYTE(255*(1-fade*fade*fade)),LWA_ALPHA);
+            const auto fade=std::max(0.f,1-t*1.35f);
+            const auto opacity=BYTE(255*(1-fade*fade*fade));
+            if (opacity!=launchOpacity) {
+                launchOpacity=opacity;
+                SetLayeredWindowAttributes(hwnd,0,opacity,LWA_ALPHA);
+            }
             continue;
         }
         if (motion==&treeMotion && !motion->duration) finishFold();
@@ -1270,6 +1274,11 @@ void Window::tick() {
             continue;
         }
         if (motion==&treeMotion) {
+            const int extent=std::min(foldCount*px(34),int(sidebar.bottom)-px(52));
+            const auto shown=[&](float value) {
+                return int((foldFrom+(float(opening)-foldFrom)*value)*extent);
+            };
+            if (motion->duration && foldIndex==-1 && shown(previous)==shown(motion->value)) continue;
             InvalidateRect(hwnd,&sidebar,FALSE);
             continue;
         }
@@ -1283,9 +1292,11 @@ void Window::tick() {
             continue;
         }
         if (motion==&pathMotion) {
-            auto address=panes[pathSide].addressBox;
-            InflateRect(&address,px(4),px(4));
-            InvalidateRect(hwnd,&address,FALSE);
+            if (BYTE(165*(1-previous))!=BYTE(165*(1-motion->value))) {
+                auto address=panes[pathSide].addressBox;
+                InflateRect(&address,px(4),px(4));
+                InvalidateRect(hwnd,&address,FALSE);
+            }
             const auto inset=[&](float value) { return int(px(4)*4*value*(1-value)); };
             if (sideTarget>=0 && inset(previous)!=inset(motion->value)) {
                 const int y=sideTarget-scroll;
@@ -1380,9 +1391,11 @@ LRESULT Window::styleRows(NMLVCUSTOMDRAW& drawing) {
         const bool selected=(state&LVIS_SELECTED)!=0;
         const bool focused=(state&LVIS_FOCUSED) && GetFocus()==list && !(SendMessageW(list,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS);
         const bool scrolling=list==enteringList && wheelMotion.duration;
-        const bool hot=!scrolling && ((tracking && index==hoverRow) || (space && index==spaceHot));
+        const bool mapHot=space && !tracking && spaceHot>=0 && index>=spaceHot && index<spaceHot+spaceHotCount;
+        const bool hot=!scrolling && ((tracking && index==hoverRow) || mapHot);
         const bool leaving=!scrolling && rowMotion.duration && previousListHover==list && previousRow==index;
-        const float amount=hot?rowMotion.value:leaving?1-rowMotion.value:0;
+        const float hoverAmount=mapHot?1.f:rowMotion.value;
+        const float amount=hot?hoverAmount:leaving?1-rowMotion.value:0;
         const auto tint=space?spaceColor(index):selectionTint();
         const auto stripe=index%2?mixColor(white,ink,.016f):white;
         auto area=paint.rc;

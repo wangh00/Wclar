@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Wclar VERSION 1.0.9 LANGUAGES C CXX RC)
+project(Wclar VERSION 1.1.0 LANGUAGES C CXX RC)
 include(resources/locales/catalog.cmake)
 include(FetchContent)
 function(remote_libraries)
@@ -57,6 +57,15 @@ function(remote_libraries)
     endif()
 endfunction()
 remote_libraries()
+FetchContent_Populate(scintilla
+    URL https://www.scintilla.org/scintilla570.zip
+    URL_HASH SHA256=3c295e5d84694b35e5cb7094b78fad617fcc0287390935e381ec2b66d09bb32e)
+include(scripts/scintilla.cmake)
+target_compile_features(scintilla PRIVATE cxx_std_20)
+target_compile_options(scintilla PRIVATE /utf-8 /EHsc "$<$<CONFIG:Release>:/O1;/GL;/Gw>")
+target_compile_definitions(scintilla PRIVATE NO_CXX11_REGEX)
+set_property(TARGET scintilla PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+configure_file("${scintilla_SOURCE_DIR}/License.txt" "${CMAKE_CURRENT_BINARY_DIR}/scintilla-license.txt" COPYONLY)
 set(query_sources
     src/filesystem/directory.cpp
     src/search/query.cpp
@@ -69,6 +78,8 @@ set(speed_sources
     src/ui/icons.cpp
     src/ui/views.cpp
     src/operations/analysis.cpp
+    src/operations/text_diff.cpp
+    src/operations/json_diff.cpp
     src/operations/folder_sizes.cpp
     src/operations/size_tree.cpp
     src/search/index.cpp
@@ -90,6 +101,7 @@ set(compact_sources
     src/ui/shell_menu.cpp
     src/ui/search.cpp
     src/ui/tools.cpp
+    src/ui/text_diff.cpp
     src/ui/space.cpp
     src/operations/archivers.cpp
     src/operations/transfer.cpp
@@ -130,10 +142,10 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     target_link_options(Wclar PRIVATE "$<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF,5>")
 endif()
 set_property(TARGET Wclar PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(Wclar PRIVATE libcurl_static xmllite winsqlite3 propsys comctl32 shell32 shlwapi ole32 uuid uxtheme windowscodecs runtimeobject gdiplus dwmapi winhttp bcrypt crypt32)
+target_link_libraries(Wclar PRIVATE scintilla imm32 libcurl_static xmllite winsqlite3 propsys comctl32 shell32 shlwapi ole32 uuid uxtheme windowscodecs runtimeobject gdiplus dwmapi winhttp bcrypt crypt32)
 install(TARGETS Wclar RUNTIME DESTINATION .)
 
-add_executable(WclarTests EXCLUDE_FROM_ALL tests/regression.cpp $<TARGET_OBJECTS:Wclar>)
+add_executable(WclarTests EXCLUDE_FROM_ALL tests/regression.cpp resources/app.manifest $<TARGET_OBJECTS:Wclar>)
 target_compile_features(WclarTests PRIVATE cxx_std_20)
 target_compile_options(WclarTests PRIVATE /utf-8 /W4 /permissive- /EHsc)
 target_include_directories(WclarTests PRIVATE src resources "${CMAKE_CURRENT_BINARY_DIR}")

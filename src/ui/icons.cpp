@@ -205,7 +205,8 @@ void Window::applyIcons() {
         DestroyIcon(item->icon);
         item->icon=nullptr;
     }
-    clearListFrame();
+    // 入场动画结束会重绘整张列表，期间保留快照，避免每批图标都重画所有行。
+    if (!reveal.duration) clearListFrame();
     for (const auto list:{panes[0].list,panes[1].list,results}) {
         if (!IsWindowVisible(list)) continue;
         if (list==enteringList && reveal.duration) continue;

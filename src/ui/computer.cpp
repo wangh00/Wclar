@@ -51,6 +51,7 @@ void Window::releaseDrive(const Path& root,DWORD serial,bool eject) {
         }
     };
     if (report && (under(report->root,root) || under(report->right,root))) showTool(Tool::Computer);
+    if (under(lastSpaceRoot,root)) lastSpaceRoot.clear();
     if (tool==Tool::Shell && under(archivePath,root)) showTool(Tool::Computer);
     for (int side=0;side<2;++side) {
         auto& p=panes[side];
@@ -253,7 +254,9 @@ void Window::refreshDrives(bool force,DWORD changedMask) {
         if (!(changed&bit)) continue;
         const Path root=wstring(1,wchar_t(L'A'+i))+L":\\";
         folderSizes.invalidate(root,true);
-        std::erase_if(spaceHistory,[&](const auto& entry){return under(entry->root,root);});
+        const auto affected=[&](const auto& entry){return under(entry->root,root);};
+        std::erase_if(spaceHistory,affected);
+        std::erase_if(spacePrefetch,affected);
         if (removed&bit) for (auto peer:liveWindows) peer->releaseDrive(root,serials[i],false);
     }
     for (auto peer:liveWindows) {

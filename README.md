@@ -136,7 +136,7 @@ Use **Ctrl+Shift+F** to combine fields. Choose the last 1, 7 or 30 days, or ente
 - **Verify files.** Select one or more files and press **Ctrl+Shift+H**. Paste a reference checksum to compare it with the selected file. Wclar recognizes SHA-256, SHA-1 and MD5 by length.
 - **Customize commands.** In **Settings → Shortcuts**, select a command and press a new key combination or Backspace, then click **Apply**. Hiding a command from the context menu keeps its shortcut active.
 - **Organize files across folders.** Open a color in the sidebar, select the items you need and right-click to copy, move or rename them. Press **Delete** in a color view to remove just that tag. In **All tags**, it clears all colors from the selection.
-- **[Compare text files](docs/images/text-diff-en.png).** Select two plain text files or one per pane, then open **Text comparison** in the sidebar. You can also choose the files there. Use **Changes only** or jump between differences. Each file can contain up to 200,000 lines and occupy up to 8 MiB.
+- **[Compare text](docs/images/text-diff-en.png).** Type, paste or open two files. Inspect changes by character or byte, scroll both panes together, fold unchanged lines and apply edits in either direction. Save the result as a separate file. Optional JSON mode ignores formatting and object key order and shows the path of each change. Edit up to 8 MiB per pane or paste up to 32 MiB into an empty pane. Large files open in a read-only preview. Press F5 to scan all sections.
 - **Compare and sync folders.** Open a folder in each pane and choose **Compare folders**. Wclar pairs entries by relative path. **Quick compare** checks size and modification time. **Full compare** checks equal-sized files byte by byte. Save your comparison settings and exclusion patterns as a preset. Select items or leave the selection empty to use the filtered results. Click **Sync**, choose a direction and decide whether to add missing items only or also replace changed files. Review the destination and counts before confirming. Replacements use the source version and cannot be undone. Wclar keeps destination-only items and skips type conflicts.
 - **Review files.** Press **Space** to preview images, text and PDFs or play supported audio and video. Find text or change its encoding, rotate images or view them at actual size. Press **F2** to rename one item in place or review a batch rename. Save regular expressions, case and extension changes as a preset.
 - **Keep your place.** Open a folder from indexed search and press **Alt+Left** to return to the same query, selection and scroll position. Middle-click a folder to open it in a new tab instead.
@@ -168,7 +168,7 @@ On first launch Wclar imports settings, pins, tags, workspaces, saved windows, u
 
 ## Build
 
-The first build downloads pinned libcurl and libssh2 source archives. CMake verifies their SHA-256 checksums and links both libraries statically. Only Wclar.exe is needed at runtime.
+The first build downloads pinned libcurl, libssh2 and Scintilla source archives. CMake verifies their SHA-256 checksums and links all three libraries statically. Only Wclar.exe is needed at runtime.
 
 Install Visual Studio 2022 Build Tools with Desktop development with C++, a Windows SDK, CMake 3.24+ and Ninja. From the repository root run `.\scripts\build.cmd`. It builds the x64 Release executable at `dist\Wclar.exe`. Build intermediates stay in `.cache\`.
 

@@ -188,6 +188,10 @@ public:
     IFACEMETHODIMP DragOver(DWORD keys,POINTL point,DWORD* effect) override {
         POINT client{point.x,point.y};
         ScreenToClient(window.hwnd,&client);
+        if (window.tool==Tool::TextDiff && client.x>=window.content.left) {
+            *effect=canPin && sources.size()==1?allowedEffects&DROPEFFECT_COPY:DROPEFFECT_NONE;
+            return S_OK;
+        }
         if (springOpened && (abs(client.x-anchor.x)>4 || abs(client.y-anchor.y)>4)) springOpened=false;
         const auto now=GetTickCount64();
         if (window.tool==Tool::Browse && !springOpened && now-scrolled>=90 && (virtualFiles || !sources.empty())) {
@@ -255,6 +259,11 @@ public:
             *effect=allowedEffects&DROPEFFECT_LINK?DROPEFFECT_LINK:DROPEFFECT_COPY;
             return DragLeave();
         }
+        if (window.tool==Tool::TextDiff && canPin && sources.size()==1) {
+            *effect=allowedEffects&DROPEFFECT_COPY;
+            window.compareEdits(false,client.x>=window.diffBox[1].left,sources.front());
+            return DragLeave();
+        }
         const auto destination=springOpened && abs(client.x-anchor.x)<=4 && abs(client.y-anchor.y)<=4
             ?hovering:hitTarget(window,client).path;
         if (virtualFiles) {
@@ -309,6 +318,7 @@ void Window::drop(HDROP files) {
         pinFolders(*this,std::move(items));
         return;
     }
+    if (tool==Tool::TextDiff && items.size()==1) return compareEdits(false,point.x>=diffBox[1].left,items.front());
     const auto target=hitTarget(*this,point);
     DWORD keys=0;
     if (GetKeyState(VK_CONTROL)<0) keys|=MK_CONTROL;

@@ -11,6 +11,18 @@ using namespace winrt::Windows::Data::Json;
 
 const wchar_t* currentVersion() { return WCLAR_VERSION; }
 
+bool storeFile(const Path& file,const std::string& bytes) {
+    const Path tmp=file.wstring()+L"."+to_wstring(GetCurrentProcessId())+L".tmp";
+    const auto handle=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+    if (handle==INVALID_HANDLE_VALUE) return false;
+    DWORD count;
+    const bool written=WriteFile(handle,bytes.data(),DWORD(bytes.size()),&count,nullptr) && count==bytes.size();
+    CloseHandle(handle);
+    if (written && MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(tmp.c_str());
+    return false;
+}
+
 namespace {
 constexpr DWORD maxManifest=64*1024, maxExe=16*1024*1024;
 constexpr int day=24*60*60;
@@ -24,18 +36,6 @@ std::string readFile(const Path& path,DWORD limit) {
     input.seekg(0);
     if (!input.read(bytes.data(),bytes.size())) return {};
     return bytes;
-}
-
-bool store(const Path& file,const std::string& bytes) {
-    const Path tmp=file.wstring()+L"."+to_wstring(GetCurrentProcessId())+L".tmp";
-    const auto handle=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
-    if (handle==INVALID_HANDLE_VALUE) return false;
-    DWORD count;
-    const bool written=WriteFile(handle,bytes.data(),DWORD(bytes.size()),&count,nullptr) && count==bytes.size();
-    CloseHandle(handle);
-    if (written && MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return true;
-    DeleteFileW(tmp.c_str());
-    return false;
 }
 
 using Digest=std::array<BYTE,32>;
@@ -205,7 +205,7 @@ void CALLBACK poll(HWND,UINT,UINT_PTR timer,DWORD) {
     state.busy=false;
     state.status=finished->cancelled?Text::Cancelled:finished->result;
     if (state.status==Text::UpdateReady) {
-        state.ready=store(package,finished->bytes);
+        state.ready=storeFile(package,finished->bytes);
         if (!state.ready) state.status=Text::UpdateWrite;
     }
     if (state.status==Text::UpdateFound) {
@@ -213,7 +213,7 @@ void CALLBACK poll(HWND,UINT,UINT_PTR timer,DWORD) {
         if (versionOf(finished->release.version)>=versionOf(state.latest.version)) {
             state.latest=finished->release;
             state.ready=false;
-            if (!store(manifest,finished->bytes)) state.status=Text::UpdateWrite;
+            if (!storeFile(manifest,finished->bytes)) state.status=Text::UpdateWrite;
         }
         if (versionOf(state.latest.version)<=versionOf(WCLAR_VERSION)) {
             state.latest={};
@@ -290,7 +290,7 @@ void Updates::save() {
     options.SetNamedValue(L"checked",JsonValue::CreateNumberValue(double(checked)));
     options.SetNamedValue(L"later",JsonValue::CreateNumberValue(double(later)));
     options.SetNamedValue(L"skip",JsonValue::CreateStringValue(skipped));
-    const bool saved=store(directory/L"options.json",winrt::to_string(options.Stringify()));
+    const bool saved=storeFile(directory/L"options.json",winrt::to_string(options.Stringify()));
     if (!saved) status=Text::UpdateWrite;
     if (saved) notifySettings(nullptr);
     refresh();
@@ -392,7 +392,7 @@ bool Updates::install(Window& window,bool restart) {
         return false;
     }
     const auto backup=readFile(image,maxExe);
-    if (backup.empty() || !store(helper,backup)) return false;
+    if (backup.empty() || !storeFile(helper,backup)) return false;
     const auto lock=CreateFileW(helper.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
     if (lock==INVALID_HANDLE_VALUE) return false;
     winrt::handle held(lock);
@@ -436,7 +436,7 @@ int applyUpdate(DWORD pid,bool restart) {
         return !restart || launchUpdated(target);
     };
     if (replace()) return 0;
-    store(folder/L"failed","1");
+    storeFile(folder/L"failed","1");
     if (readFile(target,maxExe)!=original && !CopyFileW(previous.c_str(),path,FALSE)) return 1;
     if (restart && readFile(target,maxExe)==original)
         spawn(target,L"--updated "+to_wstring(GetCurrentProcessId()));

@@ -114,8 +114,11 @@ void Pane::stop(bool keepIndex) {
 void Pane::rebuild(bool restore) {
     rebuilding = true;
     auto& tab = current();
-    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-    ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    const bool replacing=ListView_GetItemCount(list)>0 || (restore && !tab.selection.empty());
+    if (replacing) {
+        SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+        ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    }
     populateRows();
     ListView_SetItemCountEx(list, static_cast<int>(visible.size()), LVSICF_NOSCROLL);
     int top = -1, first = -1;
@@ -137,7 +140,7 @@ void Pane::rebuild(bool restore) {
     }
     if (tab.fast) restoringResults=(!tab.selection.empty() && first<0) || (!tab.top.empty() && top<0);
     if (first >= 0) ListView_SetSelectionMark(list, first);
-    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    if (replacing) SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     if (keepSizeTop && !visible.empty()) top=0;
     keepSizeTop=false;
     if (top>0 && !visible[top-1]->folder) --top;
@@ -277,6 +280,8 @@ void Pane::consume() {
         if (!batch.finished) {
             if (batch.items.empty()) continue;
             scan->storage.push_back(std::move(batch.items));
+            // 同一批消息已包含排序结果，只保留行指针依赖的存储。
+            if (!tab.searching() && batches.back().finished) continue;
             const bool prefiltered=tab.searching() && scan->criteria==tab;
             for (auto& item : scan->storage.back()) {
                 if (tab.searching() && order.size()>=tab.resultLimit) break;

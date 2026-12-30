@@ -51,7 +51,9 @@ enum Command {
     SaveSearch, LoadSearch, RemoveSearch, SyncFolders, FileHashes, RemoteConnections, RemoteUpload, RemoteDownload, EditColumnFilter, ClearCriterion,
     PairNav, SwapViews, FlatFiles, ExportRows, ExportPicked, FileTimes, HardLink, SymbolicLink, Junction, CompareOptions,
     FitImage, OriginalImage, RotateImage, PanImage, TextOptions, FindPreview, WrapPreview, NumberPreview,
-    RetryFailed, FilterFailures, SpaceView, SpaceCrumb, SpaceDrives, SelectPreviewTab
+    RetryFailed, FilterFailures, SpaceView, SpaceCrumb, SpaceDrives, SelectPreviewTab,
+    DiffMenu, DiffSwap, DiffSplit, DiffMap, DiffBytes, DiffKind, DiffApply, DiffModeMenu, DiffSave,
+    DiffFind, DiffJump, DiffPage, DiffBlock, DiffList, DiffSelect, DiffListScroll, DiffChapter, DiffSkip, DiffOpen, DiffOriginal, DiffExport, DiffCopyPath
 };
 
 struct CommandOption {
@@ -668,14 +670,50 @@ struct Window {
     void tagMenu(POINT point,bool context);
     void changeTags(int color,bool remove=false);
     std::shared_ptr<Analysis> report;
+    HWND diffEdit[2]{};
+    RECT diffBox[2]{};
+    unsigned diffDirty=0;
+    struct DiffSettings {
+        DiffOptions options;
+        int context=1;
+        bool linked=true,wrap=false,visible=false,highlight=true,byBlock=false,manual=false;
+        unsigned flags() const;
+        void restore(unsigned flags);
+    } diffSettings;
+    struct : DiffSettings {
+        TextComparison::Files files;
+        Path source[2];
+        int anchor=-1,category=0,page=0,searchScope=0;
+        bool details=false,list=false,formatted=false;
+        RECT listBox{};
+        int listTop=0;
+        std::shared_ptr<const DiffBook> book;
+        int chapter=0;
+        Bytes origin[2]{},lineBase[2]{};
+        wstring jump;
+        int hoverChange=-1;
+        wstring query;
+        vector<int> navigation;
+        int paintedFrom=0,paintedTo=0;
+        int selectedFrom=-1,selectedTo=0;
+        int split=50,current=-1,side=0;
+        bool drawing=false;
+        DWORD lastSplit=0;
+        int leading[2]{},inset[2]{};
+        wstring format[2],detail[2];
+        vector<std::pair<int,int>> folds[2];
+        vector<std::pair<int,COLORREF>> marks;
+        RECT map{};
+    } diffView;
     vector<size_t> rowIndex;
     int reportFilter=0, reportY=0;
     bool scanning=false;
     size_t displayedScanned=0,displayedChecked=0;
-    inline static std::deque<std::shared_ptr<Analysis>> spaceHistory;
+    inline static std::deque<std::shared_ptr<Analysis>> spaceHistory,spacePrefetch;
     inline static vector<Window*> spaceWindows;
+    Path lastSpaceRoot,spaceBrowsePath;
     HWND skippedDialog{};
-    void releaseReport(bool keepHistory=false);
+    void releaseReport();
     void separateSpaceResult();
     RankedFiles spaceFiles;
     int spaceGroup=-1, threshold=0;
@@ -686,26 +724,53 @@ struct Window {
         Bytes bytes;
         float start=0,sweep=0;
         int count=1;
+        bool external=false;
+        wstring groupName() const;
+        wstring summary(Bytes total) const;
     };
     vector<SpaceMark> spaceMarks;
+    struct SpaceLevel {
+        int offset;
+        SpaceMark group;
+        int top;
+    };
+    vector<SpaceLevel> spaceLevels;
+    struct SpaceVisit {
+        Path folder;
+        std::weak_ptr<Analysis> source;
+        Bytes total;
+        int top;
+        vector<std::pair<SpaceMark,int>> groups;
+    };
+    vector<SpaceVisit> spaceVisits;
+    Bytes spaceTotal() const { return spaceLevels.empty()?report->total:spaceLevels.back().group.bytes; }
     HWND spaceAddress{};
     RECT spacePathBox{},spacePlot{},spaceOrigin{};
     Path spaceReturn;
-    int spaceHot=-1,spacePressed=-1;
+    int spaceHot=-1,spaceHotCount=1,spacePressed=-1;
+    int spaceNext=0,spaceEnd=0;
+    bool selectingSpace=false;
+    void stopSpaceSelection();
+    void continueSpaceSelection();
     DWORD spaceClick=0;
     Bytes spaceFrom=0;
     Transition spaceMotion,spaceHover,spaceNumber;
     HFONT spaceFont{};
+    void groupSpace();
+    void enterSpaceGroup(const SpaceMark& group,int top);
+    void selectSpaceRows(int row,int count,int top=-1);
+    void changeSpaceLevel(const SpaceMark* group);
     void arrangeSpace();
     void paintSpacePlot(HDC dc);
     COLORREF spaceColor(int row) const;
-    int spaceAt(POINT pt) const;
-    void trackSpace(int row);
-    void selectSpace(int row);
+    RECT spaceTileRect(RECT rect) const;
+    const SpaceMark* spaceAt(POINT pt) const;
+    void trackSpace(int row,int count=1);
+    void selectSpace(const SpaceMark& mark);
     void changeSpaceRoot(Path path);
     bool fileRanking() const { return reportFilter==1 || spaceGroup>=0; }
     size_t countedFolders=0, totalFolders=0;
-    ULONGLONG scanStarted=0;
+    ULONGLONG scanStarted=0,scanSeconds=0;
     wstring tip;
     Transition tabMotion, hoverMotion, sideMotion, reveal, graphMotion, focusMotion, pressMotion, filterMotion;
     Transition rowMotion,scrollMotion,wheelMotion,tabSizeMotion,dragMotion,paneMotion,imageMotion;
@@ -724,6 +789,7 @@ struct Window {
     void switchPane(int side);
     Transition previewMotion, taskMotion, treeMotion, pathMotion, launchMotion;
     bool firstFrame=true;
+    BYTE launchOpacity=0;
     POINT launchPosition{};
     void finishLaunch();
     int foldIndex=-2, foldCount=0, pathSide=0;
@@ -748,7 +814,7 @@ struct Window {
     void refreshBackground();
     void paintPaper(HWND child,HDC dc,RECT area);
     vector<RGBQUAD> samples;
-    void glass(HDC dc,RECT rect,Material style,float opacity=1);
+    void glass(HDC dc,RECT rect,Material style,float opacity=1,int cornerRadius=0);
     void frostBackdrop(HDC dc,RECT area);
     int frameHover=0, framePressed=0;
     bool ticking=false, frameTimerChecked=false;
@@ -800,7 +866,7 @@ struct Window {
     void create(const Path& initial,const Tab* detached);
     void setFonts();
     void prepareAddress(int side);
-    enum class Layout { Full, Animation, Filter };
+    enum class Layout { Full, Animation, Filter, Prepare };
     void layout(Layout reason=Layout::Full);
     void paint(HDC dc);
     void button(HDC dc, RECT r, Command cmd, int side, int index, const wstring& icon,
@@ -839,7 +905,30 @@ struct Window {
     void registerDrops();
     void dragSelection(int side);
     void showTool(Tool next,Path left={},Path right={});
-    void beginReport(Path root, Path right={});
+    void beginReport(Path root, Path right={},bool forceSpace=false,TextComparison::Inputs inputs={},int page=-1,bool previewLarge=true);
+    void compareEdits(bool reload=false,int picked=-1,Path file={});
+    void layoutDiff();
+    void positionDiff(int side,int top);
+    void drawDiff(HDC dc);
+    void applyDiff();
+    void diffNotify(NMHDR* header);
+    void diffCommand(Command action,int index);
+    void selectChange(int index,bool jump);
+    void diffMenu(int choice);
+    void mergeDiff(int target,int scope);
+    void saveDiff(int side);
+    void findDiff(bool promptUser,bool reverse=false);
+    void jumpDiff(const wstring& location);
+    void paintDiffRange();
+    void drawDiffDetails(HDC dc);
+    void drawDiffGutter(HDC dc);
+    void drawDiffList(HDC dc);
+    wstring diffSummary(int index) const;
+    void openDiffPage(int page);
+    void pasteLarge(int side,wstring value);
+    void loadDiff(int side,const wstring& value);
+    void jsonView(bool formatted);
+    void exportDiff();
     void refreshReport();
     void displayRows();
     void updateSpace();
@@ -902,6 +991,7 @@ struct Window {
 
 wstring controlText(HWND control);
 bool clipboard(HWND owner,Command action,const vector<Path>& sources,DWORD expected=0);
+wstring readOpenClipboardText(size_t limit=SIZE_MAX);
 vector<Path> droppedPaths(HDROP drop);
 Path chooseFolder(HWND owner,LPCWSTR title,const Path& initial={});
 void showError(HWND owner, const wstring& message);

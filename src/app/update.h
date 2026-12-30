@@ -2,6 +2,8 @@
 #include "ui/window.h"
 #include <ctime>
 
+bool storeFile(const Path& file,const std::string& bytes);
+
 struct Release {
     wstring version, hash, en, zh;
     DWORD size=0;

@@ -1,10 +1,709 @@
 #include "ui/window.h"
+#include "ui/glass.h"
+#include <Scintilla.h>
 #include <cstdio>
 #include <fstream>
 
 namespace fs=std::filesystem;
 
 #define CHECK(test) do { if (!(test)) { std::fprintf(stderr,"Line %d: %s\n",__LINE__,#test); return false; } } while (0)
+
+static bool spaceMap(HWND parent,const Path& base) {
+    Window view;
+    view.hwnd=parent;
+    view.results=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_OWNERDATA,0,0,460,440,
+                               parent,nullptr,nullptr,nullptr);
+    CHECK(view.results);
+    view.content={0,0,1000,728};
+    view.tool=Tool::Space;
+    view.report=std::make_shared<Analysis>();
+    auto& job=*view.report;
+    job.tool=Tool::Space;
+    job.root=L"C:\\";
+    for (const auto size:{45600,23400,19200,10600,7300,1600,428,85,1,1,0}) {
+        const auto path=job.root/to_wstring(job.rows.size());
+        job.rows.push_back({path,{},Bytes(size)*1024*1024});
+        job.total+=job.rows.back().size;
+    }
+    const auto checkMap=[&]() {
+        int first=0;
+        Bytes bytes=0;
+        for (const auto& mark:view.spaceMarks) {
+            CHECK(mark.row==first && mark.count>0 && mark.bytes>0);
+            CHECK(mark.count==1 || mark.count<int(view.rowIndex.size()));
+            if (mark.count>1) {
+                CHECK(&mark==&view.spaceMarks.back());
+                CHECK(mark.groupName()==wstring(tr(Text::Other))+L" \u00b7 "+to_wstring(mark.count)+tr(Text::Items));
+                CHECK(mark.summary(view.spaceTotal()).find(L'#')==wstring::npos);
+            }
+            const auto& r=mark.rect;
+            CHECK(r.right-r.left>=view.px(44) && r.bottom-r.top>=view.px(18));
+            CHECK(r.left>=view.spacePlot.left && r.top>=view.spacePlot.top);
+            CHECK(r.right<=view.spacePlot.right && r.bottom<=view.spacePlot.bottom);
+            if (mark.external) {
+                CHECK(r.top>=view.spacePlot.bottom-(view.spacePlot.bottom-view.spacePlot.top)/3);
+            }
+            const auto x=(r.left+r.right)/2,y=(r.top+r.bottom)/2;
+            CHECK(view.spaceAt({x,y})==&mark);
+            CHECK(!view.spaceAt({r.left,r.top}) && !view.spaceAt({x,r.bottom}));
+            for (const auto& other:view.spaceMarks) {
+                RECT overlap;
+                CHECK(&other==&mark || !IntersectRect(&overlap,&r,&other.rect));
+            }
+            Bytes group=0;
+            for (int i=0;i<mark.count;++i) {
+                const auto& row=view.report->rows[view.rowIndex[first+i]];
+                CHECK(row.size && view.spaceColor(first+i)==view.spaceColor(first));
+                group+=row.size;
+            }
+            CHECK(group==mark.bytes);
+            first+=mark.count;
+            bytes+=group;
+        }
+        CHECK(bytes==view.spaceTotal());
+        for (int i=first;i<int(view.rowIndex.size());++i) CHECK(view.report->rows[view.rowIndex[i]].size==0);
+        return true;
+    };
+    view.displaySpace(true);
+    CHECK(checkMap());
+    view.spaceMotion.value=.12f;
+    CHECK(checkMap());
+    view.spaceOrigin=view.spaceMarks.back().rect;
+    const auto& firstTile=view.spaceMarks.front();
+    const auto scaled=view.spaceTileRect(firstTile.rect);
+    CHECK(view.spaceAt({(scaled.left+scaled.right)/2,(scaled.top+scaled.bottom)/2})==&firstTile);
+    CHECK(!view.spaceAt({firstTile.rect.left+20,firstTile.rect.top+20}));
+    view.spaceOrigin={};
+    view.spaceMotion={};
+    for (int height:{264,400,454,600}) {
+        int named=0;
+        for (int width=360;width<=850;++width) {
+            view.spacePlot={0,0,width,height};
+            view.arrangeSpace();
+            CHECK(checkMap());
+            const int singles=int(std::ranges::count(view.spaceMarks,1,&Window::SpaceMark::count));
+            CHECK(singles>=named);
+            named=singles;
+        }
+    }
+    view.content.bottom=674;
+    view.layoutTool();
+    CHECK(checkMap());
+    CHECK(view.spaceMarks.size()>=6 && view.spaceMarks[5].row==5 && view.spaceMarks[5].count==1);
+    const auto tail=view.spaceMarks.back();
+    CHECK(tail.count>=2 && tail.row+tail.count==10);
+    const auto& box=tail.rect;
+    const auto mark=view.spaceAt({(box.left+box.right)/2,(box.top+box.bottom)/2});
+    CHECK(mark==&view.spaceMarks.back());
+    view.trackSpace(mark->row,mark->count);
+    CHECK(view.spaceHot==tail.row && view.spaceHotCount==tail.count);
+    view.trackSpace(mark->row);
+    CHECK(view.spaceHotCount==1);
+    view.selectSpace(*mark);
+    CHECK(!view.spaceCompact && ListView_GetSelectedCount(view.results)==unsigned(tail.count));
+    for (int i=tail.row;i<10;++i) CHECK(ListView_GetItemState(view.results,i,LVIS_SELECTED));
+    view.selectSpace(*mark);
+    CHECK(view.spaceLevels.size()==1 && view.spaceTotal()==tail.bytes && !view.spaceCompact);
+    CHECK(view.rowIndex.front()==size_t(tail.row) && ListView_GetItemCount(view.results)==tail.count);
+    CHECK(checkMap());
+    view.toolCommand(SpaceUp,0);
+    CHECK(view.spaceLevels.empty() && view.spaceTotal()==job.total && view.rowIndex.size()==11);
+    view.selectSpace(view.spaceMarks.front());
+    CHECK(ListView_GetSelectedCount(view.results)==1 && !view.spaceCompact);
+    auto folder=std::make_shared<Analysis>();
+    job.rows.front().attributes=FILE_ATTRIBUTE_DIRECTORY;
+    folder->root=job.rows.front().path;
+    folder->tool=Tool::Space;
+    folder->hidden=job.hidden=view.hidden;
+    Window::spaceHistory={view.report};
+    Window::spacePrefetch={folder};
+    view.selectSpace(view.spaceMarks.front());
+    CHECK(view.report==folder && view.cachedSpace);
+    CHECK(Window::spacePrefetch.empty() && Window::spaceHistory.front()==folder);
+    view.toolCommand(SpaceUp,0);
+    CHECK(view.report.get()==&job && checkMap());
+    job.rows[tail.row].attributes=FILE_ATTRIBUTE_DIRECTORY;
+    folder->root=job.rows[tail.row].path;
+    view.selectSpace(view.spaceMarks.back());
+    view.selectSpace(view.spaceMarks.back());
+    view.selectSpace(view.spaceMarks.front());
+    view.selectSpace(view.spaceMarks.front());
+    CHECK(view.report==folder);
+    view.content.bottom=1200;
+    view.layoutTool();
+    view.toolCommand(SpaceUp,0);
+    CHECK(view.spaceLevels.size()==1 && view.spaceTotal()==tail.bytes);
+    CHECK(view.rowIndex.front()==size_t(tail.row) && ListView_GetNextItem(view.results,-1,LVNI_SELECTED)==0);
+    CHECK(checkMap());
+
+    view.releaseReport();
+    view.report=std::make_shared<Analysis>();
+    auto& project=*view.report;
+    project.tool=Tool::Space;
+    project.root=base;
+    project.rows={{base/L"empty"},{base/L"skipped"}};
+    project.rows.back().state=SizeState::Partial;
+    view.displaySpace(true);
+    CHECK(view.spaceMarks.empty() && view.rowIndex.size()==2);
+    project.rows.push_back({base/L"ghidra_12.2_PUBLIC",{},908591104});
+    project.total=908591104;
+    project.orderSpace();
+    view.displaySpace(true);
+    CHECK(checkMap() && view.spaceMarks.size()==1 && !view.spaceMarks.front().external);
+    project.rows.push_back({base/L"LOCAL-SETUP.md",{},5530});
+    project.total+=5530;
+    project.orderSpace();
+    view.displaySpace(true);
+    CHECK(checkMap() && view.spaceMarks.size()==2);
+    CHECK(view.spaceMarks.back().external && view.spaceMarks.back().count==1);
+    view.selectSpace(view.spaceMarks.back());
+    CHECK(ListView_GetSelectedCount(view.results)==1 && ListView_GetNextItem(view.results,-1,LVNI_SELECTED)==1);
+    project.rows.push_back({base/L".venv",{},71722598});
+    project.total+=71722598;
+    project.orderSpace();
+    view.displaySpace(true);
+    for (int dpi:{96,120,144,192}) {
+        view.dpi=dpi;
+        view.captionFont=CreateFontW(-view.px(13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        for (const auto plot:{SIZE{360,264},SIZE{499,454},SIZE{800,454}}) {
+            view.spacePlot={0,0,view.px(plot.cx),view.px(plot.cy)};
+            view.arrangeSpace();
+            CHECK(checkMap() && view.spaceMarks.size()==3 && view.spaceMarks.back().external);
+            const auto& second=view.spaceMarks[1];
+            CHECK(second.count==1 && second.row==1);
+            if (plot.cx==499) CHECK(!second.external && second.rect.right-second.rect.left>view.px(400));
+        }
+        DeleteObject(std::exchange(view.captionFont,nullptr));
+    }
+    view.dpi=96;
+    view.content={0,0,1000,728};
+    view.releaseReport();
+    view.report=std::make_shared<Analysis>();
+    auto& modules=*view.report;
+    modules.tool=Tool::Space;
+    modules.root=base;
+    modules.rows.push_back({base/L"node_modules",{},52953088});
+    for (int i=0;i<12;++i) modules.rows.push_back({base/to_wstring(i),{},33860});
+    modules.total=52953088+406320;
+    view.displaySpace(true);
+    CHECK(checkMap() && view.spaceMarks.size()==2);
+    const auto& card=view.spaceMarks.back();
+    CHECK(card.external && card.count==12 && card.bytes==406320);
+    CHECK(card.rect.bottom-card.rect.top==68);
+    view.selectSpace(card);
+    view.selectSpace(card);
+    CHECK(checkMap() && view.spaceTotal()==406320 && view.rowIndex.size()==12);
+    view.toolCommand(SpaceView,1);
+    CHECK(IsRectEmpty(&view.spacePlot) && view.rowIndex.size()==12);
+    view.toolCommand(SpaceView,0);
+    CHECK(checkMap() && view.spaceTotal()==406320);
+    view.toolCommand(SpaceUp,0);
+    CHECK(checkMap() && view.spaceTotal()==modules.total && ListView_GetSelectedCount(view.results)==12);
+
+    view.releaseReport();
+    view.report=std::make_shared<Analysis>();
+    auto& adaptive=*view.report;
+    adaptive.tool=Tool::Space;
+    adaptive.root=base;
+    for (int i=0;i<50;++i) adaptive.rows.push_back({base/(L"Folder "+to_wstring(i)),{},1024});
+    adaptive.total=50*1024;
+    view.displaySpace(true);
+    for (int dpi:{96,144,192}) {
+        view.dpi=dpi;
+        view.captionFont=CreateFontW(-view.px(13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        view.content={0,0,view.px(812),view.px(540)};
+        view.layoutTool();
+        const auto narrowCount=view.spaceMarks.size();
+        CHECK(checkMap() && narrowCount>1 && narrowCount<50);
+        view.content={0,0,view.px(1150),view.px(1120)};
+        view.layoutTool();
+        CHECK(checkMap() && view.spaceMarks.size()==50);
+        for (int i=0;i<50;++i) {
+            const auto& item=view.spaceMarks[i];
+            const auto& rect=item.rect;
+            CHECK(item.row==i && item.count==1 && item.bytes==1024);
+            CHECK(view.spaceAt({(rect.left+rect.right)/2,(rect.top+rect.bottom)/2})==&item);
+        }
+        view.selectSpace(view.spaceMarks.back());
+        view.content={0,0,view.px(812),view.px(540)};
+        view.layoutTool();
+        CHECK(checkMap() && view.spaceMarks.size()==narrowCount);
+        CHECK(ListView_GetNextItem(view.results,-1,LVNI_SELECTED)==49);
+        DeleteObject(std::exchange(view.captionFont,nullptr));
+    }
+    view.dpi=96;
+    view.content={0,0,1000,728};
+    for (int i=0;i<50;++i) adaptive.rows[i].size=10000000/(1+i);
+    adaptive.orderSpace();
+    adaptive.total=adaptive.spaceEnds.back();
+    view.displaySpace(true);
+    CHECK(checkMap() && view.spaceMarks.front().count==1 && view.spaceMarks.back().count>1);
+    for (int height=264;height<=680;height+=4) {
+        view.spacePlot={0,0,480,height};
+        view.arrangeSpace();
+        CHECK(checkMap());
+    }
+    view.releaseReport();
+    view.report=std::make_shared<Analysis>();
+    auto& large=*view.report;
+    large.tool=Tool::Space;
+    large.root=base;
+    large.rows.push_back({base/L"large",{},1000000});
+    for (int i=10000;i>0;--i) large.rows.push_back({base/to_wstring(i),{},1});
+    large.rows.push_back({base/L"empty",{},0});
+    large.stats.all.bytes=1010000;
+    large.ready=true;
+    Window::spaceWindows.push_back(&view);
+    view.scanning=true;
+    view.displaySpace(true);
+    view.updateSpace();
+    CHECK(view.scanning);
+    const auto deadline=GetTickCount64()+5000;
+    while (large.ordering && GetTickCount64()<deadline) Sleep(1);
+    view.updateSpace();
+    CHECK(!view.scanning && view.spaceMarks.size()==2 && view.spaceMarks.back().count==10000);
+    CHECK(large.scannedAt.wYear>0);
+    large.scannedAt.wYear=2001;
+    CHECK(large.rows[view.rowIndex[1]].path==base/L"1");
+    view.selectSpace(view.spaceMarks.back());
+    CHECK(ListView_GetSelectedCount(view.results)==10000);
+    CHECK(!ListView_GetItemState(view.results,0,LVIS_SELECTED));
+    CHECK(!ListView_GetItemState(view.results,10001,LVIS_SELECTED));
+    view.selectSpace(view.spaceMarks.back());
+    CHECK(checkMap() && view.spaceTotal()==10000 && view.spaceMarks.size()>1);
+    CHECK(view.spaceMarks.front().count==1 && view.spaceMarks.back().count>192);
+    const auto middle=view.spaceMarks.back();
+    view.selectSpace(middle);
+    while (view.spaceNext<view.spaceEnd) view.continueSpaceSelection();
+    CHECK(ListView_GetSelectedCount(view.results)==unsigned(middle.count));
+    CHECK(ListView_GetNextItem(view.results,-1,LVNI_SELECTED)==middle.row);
+    view.selectSpace(middle);
+    CHECK(checkMap() && view.spaceTotal()==middle.bytes && view.spaceLevels.size()==2);
+    view.toolCommand(SpaceUp,0);
+    CHECK(checkMap() && view.spaceTotal()==10000);
+    view.toolCommand(SpaceUp,0);
+    CHECK(checkMap() && view.spaceLevels.empty() && view.spaceTotal()==large.total);
+
+    const auto root=base/L"space";
+    fs::create_directory(root);
+    std::ofstream(root/L"zero.jpg");
+    std::ofstream(root/L"note.txt")<<"abc";
+    Window peer;
+    peer.hwnd=parent;
+    peer.results=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_OWNERDATA,0,0,460,440,
+                               parent,nullptr,nullptr,nullptr);
+    peer.tool=Tool::Space;
+    peer.content=view.content;
+    peer.beginReport(root);
+    view.beginReport(root);
+    CHECK(view.report==peer.report);
+    view.toolCommand(ScanAgain,0);
+    CHECK(view.report!=peer.report && !peer.report->cancelled);
+    const auto until=GetTickCount64()+5000;
+    while ((!view.report->ready || !peer.report->ready) && GetTickCount64()<until) Sleep(1);
+    CHECK(view.report->ready && peer.report->ready);
+    view.message(SpaceBatchReady,reinterpret_cast<WPARAM>(peer.report.get()),0);
+    CHECK(view.scanning && view.rowIndex.empty());
+    MSG msg{};
+    while (PeekMessageW(&msg,parent,SpaceBatchReady,SpaceBatchReady,PM_REMOVE)) {
+        view.message(msg.message,msg.wParam,msg.lParam);
+        peer.message(msg.message,msg.wParam,msg.lParam);
+    }
+    CHECK(!view.scanning && !peer.scanning);
+    CHECK(Window::spaceHistory.front()==view.report && view.report->total==3);
+    CHECK(view.report->scannedAt.wYear>2001);
+    peer.changeSpaceRoot(root);
+    CHECK(peer.cachedSpace && peer.report==view.report && peer.rowIndex.size()==2);
+    view.changeSpaceRoot(root);
+    CHECK(view.cachedSpace && !view.scanning && checkMap());
+    view.toolCommand(FilterReport,2);
+    CHECK(view.rowIndex.size()==2 && view.rowIndex.back()==size_t(SpaceKind::Image));
+    ListView_SetItemState(view.results,1,LVIS_SELECTED,LVIS_SELECTED);
+    view.toolCommand(SpaceDrill,0);
+    CHECK(view.spaceFiles.size()==1 && view.spaceFiles.front()->size==0);
+    peer.releaseReport();
+    view.pane().tabs.emplace_back(base);
+    view.places.push_back({Text::Home,L"",base});
+    const auto completed=view.report;
+    view.showTool(Tool::Computer);
+    CHECK(Window::spaceWindows.empty());
+    view.showTool(Tool::Space);
+    CHECK(view.report==completed && view.cachedSpace && !view.scanning);
+    CHECK(view.report->root==root && view.rowIndex.size()==2);
+    view.showTool(Tool::Computer);
+    view.showTool(Tool::Space,base);
+    CHECK(view.report->root==base && view.cachedSpace && !view.scanning);
+    CHECK(view.rowIndex.size()==10002 && view.report->scannedAt.wYear==2001);
+    const auto waitForScan=[&] {
+        const auto end=GetTickCount64()+5000;
+        while (view.scanning && GetTickCount64()<end) {
+            view.updateSpace();
+            if (view.scanning) Sleep(1);
+        }
+        return !view.scanning && view.report->issue.empty();
+    };
+    for (int i=0;i<10;++i) {
+        const auto path=root/to_wstring(i);
+        fs::create_directories(path/L"child");
+        std::ofstream(path/L"child"/L"file")<<"x";
+        view.changeSpaceRoot(path);
+        CHECK(view.scanning && waitForScan());
+        CHECK(view.report->total==1 && Window::spacePrefetch.size()<=7);
+    }
+    CHECK(Window::spacePrefetch.size()==7);
+    view.changeSpaceRoot(root/L"0");
+    CHECK(view.cachedSpace && !view.scanning);
+    view.changeSpaceRoot(root/L"9"/L"child");
+    CHECK(view.cachedSpace && view.report->total==1);
+    const auto child=view.report;
+    std::ofstream(child->root/L"file")<<"changed";
+    view.changeSpaceRoot(root/L"9");
+    view.toolCommand(ScanAgain,0);
+    CHECK(view.scanning && waitForScan() && view.report->total==7);
+    view.changeSpaceRoot(child->root);
+    CHECK(view.cachedSpace && view.report==child && view.report->total==1);
+    view.toolCommand(ScanAgain,0);
+    CHECK(view.scanning && waitForScan() && view.report->total==7 && view.report!=child);
+    view.changeSpaceRoot(root);
+    CHECK(view.report==completed && view.cachedSpace && view.report->total==3);
+    view.hidden=HiddenFiles;
+    view.changeSpaceRoot(root);
+    CHECK(view.scanning && waitForScan() && view.report->total==19);
+    view.hidden=0;
+    view.changeSpaceRoot(base/L"SPACE");
+    CHECK(view.cachedSpace && view.report==completed);
+    view.changeSpaceRoot(base);
+    CHECK(view.cachedSpace && view.rowIndex.size()==10002 && view.report->scannedAt.wYear==2001);
+    view.releaseReport();
+    DestroyWindow(peer.results);
+    DestroyWindow(view.results);
+    fs::remove_all(root);
+    return true;
+}
+
+static bool textComparison(const Path& base,HWND parent) {
+    const auto file=base/L"diff.txt";
+    std::ofstream(file,std::ios::binary)<<"start\r\nbefore\r\nend";
+    const auto before=std::make_shared<const wstring>(L"start\nbefore\nend");
+    const auto after=std::make_shared<const wstring>(L"start\r修改🙂\rend\rnew");
+    Analysis single;
+    single.tool=Tool::TextDiff;
+    single.right=file;
+    single.run();
+    CHECK(single.issue.empty() && single.text->rows.empty());
+    CHECK(*single.text->content[1]==L"start\r\nbefore\r\nend");
+    Analysis pasted;
+    pasted.tool=Tool::TextDiff;
+    pasted.inputs={before,after};
+    pasted.run();
+    CHECK(pasted.ready && pasted.issue.empty() && pasted.hasText(0) && pasted.hasText(1));
+    CHECK(pasted.text->modified==1 && pasted.text->inserted==1 && !pasted.text->removed);
+    CHECK(pasted.text->lines[1][1]==L"修改🙂" && pasted.text->rows[3].left==-1);
+    for (int side:{0,1}) {
+        Analysis mixed;
+        mixed.tool=Tool::TextDiff;
+        mixed.inputs[side]=before;
+        CHECK(mixed.hasText(side) && !mixed.hasText(1-side));
+        (side?mixed.root:mixed.right)=file;
+        mixed.run();
+        CHECK(mixed.issue.empty() && mixed.text->rows.size()==3);
+        CHECK(!mixed.text->modified && !mixed.text->inserted && !mixed.text->removed);
+    }
+    Analysis files;
+    files.tool=Tool::TextDiff;
+    files.root=files.right=file;
+    files.run();
+    CHECK(files.issue.empty() && files.text->rows.size()==3 && !files.text->modified);
+    Analysis oversized;
+    oversized.tool=Tool::TextDiff;
+    oversized.inputs={before,std::make_shared<const wstring>(200000,L'\n')};
+    oversized.run();
+    CHECK(oversized.issue.empty() && oversized.book && oversized.book->count()>1);
+    CHECK(oversized.book->starts.back()[1].line==200000 && !oversized.book->changed.empty());
+    wstring logRows;
+    for (int i=0;i<10000;++i) logRows+=to_wstring(100000+i)+wstring(72,L'x')+L"\n";
+    Analysis shifted;
+    shifted.tool=Tool::TextDiff;
+    shifted.inputs[0]=std::make_shared<const wstring>(logRows);
+    shifted.inputs[1]=std::make_shared<const wstring>(L"added\n"+logRows);
+    shifted.text=std::make_unique<TextComparison>();
+    CHECK(shifted.comparePages()==Text::Completed);
+    CHECK(shifted.book->count()>1 && shifted.book->changed==vector<int>{0});
+    Analysis wrapped;
+    wrapped.tool=Tool::TextDiff;
+    wrapped.inputs[0]=std::make_shared<const wstring>(wstring(600000,L'A')+L"中");
+    wrapped.inputs[1]=std::make_shared<const wstring>(wstring(600000,L'A')+L"串");
+    wrapped.options.mode=DiffMode::Bytes;
+    wrapped.run();
+    CHECK(wrapped.book && wrapped.book->changed.size()==1 && wrapped.page>0);
+    CHECK(wrapped.text->changes.size()==1);
+    const auto& pageStart=wrapped.book->starts[wrapped.page][0];
+    CHECK(pageStart.raw+wrapped.text->changes[0].part[0].offset==600002);
+    CHECK(pageStart.column+wrapped.text->changes[0].part[0].start==600000);
+    const auto compare=[](wstring a,wstring b,DiffOptions options={}) {
+        auto job=std::make_shared<Analysis>();
+        job->tool=Tool::TextDiff;
+        job->inputs={std::make_shared<const wstring>(std::move(a)),std::make_shared<const wstring>(std::move(b))};
+        job->options=options;
+        job->run();
+        return job;
+    };
+    const auto sample=compare(L"{\n\"tip1\": \"支持python dict\",\n\"tip2\"\n当前节点\njson格式化，可直接\n}",
+        L"{\n\n\"tip1\": \"支持python tuple\",\n\n \n\"tip2\"\n节点\njson格式化报错，可直接\n}");
+    const auto& result=*sample->text;
+    CHECK(result.inserted==3 && result.modified==3 && !result.removed);
+    CHECK(result.rows[2].left==1 && result.rows[2].right==2);
+    CHECK(result.changes.size()==6);
+    CHECK(result.bytes(1,result.changes[0])=="\n");
+    CHECK(result.bytes(0,result.changes[1])=="dict" && result.bytes(1,result.changes[1])=="tuple");
+    CHECK(result.bytes(0,result.changes[4])=="当前" && result.changes[4].part[0].length==6);
+    CHECK(result.bytes(1,result.changes[5])=="报错");
+    Window view;
+    view.hwnd=parent;
+    view.content={0,0,1000,720};
+    view.tool=Tool::TextDiff;
+    view.report=sample;
+    view.layoutDiff();
+    CHECK(view.diffEdit[0] && view.diffEdit[1]);
+    for (int side=0;side<2;++side) view.loadDiff(side,*sample->inputs[side]);
+    view.applyDiff();
+    CHECK(view.diffView.current==0);
+    const auto edit=view.diffEdit[0];
+    CHECK(SendMessageW(edit,SCI_ANNOTATIONGETLINES,0,0)==1);
+    CHECK(SendMessageW(edit,SCI_ANNOTATIONGETLINES,1,0)==2);
+    CHECK(SendMessageW(edit,SCI_INDICATORVALUEAT,8,result.changes[1].part[0].start)==2);
+    view.diffCommand(LocateRight,0);
+    CHECK(view.diffView.current==1 && view.diffView.detail[0].find(L"64 69 63 74")!=wstring::npos);
+    CHECK(controlText(edit)==*sample->inputs[0]);
+    SendMessageW(edit,SCI_REPLACESEL,0,LPARAM("新增"));
+    CHECK(SendMessageW(edit,SCI_CANUNDO,0,0));
+    SendMessageW(edit,SCI_UNDO,0,0);
+    CHECK(controlText(edit)==*sample->inputs[0]);
+    view.report=compare(L"a\nb\nc\nd\ne\nold",L"a\nb\nc\nd\ne\nnew");
+    for (int side=0;side<2;++side) view.loadDiff(side,*view.report->inputs[side]);
+    view.diffCommand(FilterReport,1);
+    CHECK(!SendMessageW(edit,SCI_GETLINEVISIBLE,2,0));
+    view.diffCommand(FilterReport,0);
+    CHECK(SendMessageW(edit,SCI_GETLINEVISIBLE,2,0));
+    for (int theme:{2,1}) {
+        applyTheme(theme);
+        view.content.right=theme==2?540:1000;
+        view.diffView.split=theme==2?35:65;
+        view.layoutDiff();
+        CHECK(SendMessageW(edit,SCI_STYLEGETBACK,STYLE_DEFAULT,0)==white);
+        CHECK(SendMessageW(edit,SCI_STYLEGETFORE,STYLE_DEFAULT,0)==ink);
+        CHECK(view.diffBox[0].right<view.diffBox[1].left);
+        CHECK(view.diffBox[0].right-view.diffBox[0].left>140);
+    }
+    view.diffMenu(9);
+    CHECK(SendMessageW(edit,SCI_GETWRAPMODE,0,0)==SC_WRAP_WORD);
+    view.diffMenu(9);
+    view.diffMenu(10);
+    CHECK(SendMessageW(edit,SCI_GETVIEWEOL,0,0));
+    view.diffMenu(10);
+    KillTimer(parent,34);
+    view.report=compare(L"same\nend",L"intro\nsame\nend");
+    for (int side=0;side<2;++side) view.loadDiff(side,*view.report->inputs[side]);
+    view.applyDiff();
+    CHECK(view.diffView.leading[0]==1 && view.diffView.inset[0]>0);
+    CHECK(controlText(edit)==L"same\nend");
+    wstring many;
+    for (int i=0;i<199999;++i) many+=L"same\n";
+    view.report=compare(many+L"before",many+L"after");
+    CHECK(view.report->text->rows.size()==200000 && view.report->text->modified==1);
+    for (int side=0;side<2;++side) view.loadDiff(side,*view.report->inputs[side]);
+    view.applyDiff();
+    CHECK(!view.diffView.inset[0]);
+    view.diffCommand(LocateRight,0);
+    CHECK(SendMessageW(edit,SCI_GETFIRSTVISIBLELINE,0,0)>199900);
+    CHECK(SendMessageW(edit,SCI_GETFIRSTVISIBLELINE,0,0)==SendMessageW(view.diffEdit[1],SCI_GETFIRSTVISIBLELINE,0,0));
+    CHECK(controlText(edit)==*view.report->inputs[0]);
+    view.report=compare(L"one\nold A B\nend",L"one\nnew A C\nend");
+    for (int side=0;side<2;++side) view.loadDiff(side,*view.report->inputs[side]);
+    view.applyDiff();
+    view.diffCommand(DiffKind,3);
+    CHECK(view.diffView.navigation.size()==2);
+    view.diffMenu(11);
+    CHECK(view.diffView.navigation.size()==1);
+    view.diffMenu(11);
+    view.diffCommand(DiffBytes,0);
+    CHECK(view.diffView.details && view.diffBox[0].bottom<view.content.bottom-100);
+    view.diffCommand(DiffBytes,0);
+    view.diffView.side=0;
+    view.jumpDiff(L"2:2");
+    CHECK(SendMessageW(edit,SCI_GETSELECTIONSTART,0,0)==5);
+    view.diffView.query=L"old";
+    view.diffView.searchScope=2;
+    view.findDiff(false);
+    CHECK(SendMessageW(edit,SCI_GETSELECTIONSTART,0,0)==4 && SendMessageW(edit,SCI_GETSELECTIONEND,0,0)==7);
+    view.mergeDiff(0,0);
+    CHECK(controlText(edit)==L"one\nnew A B\nend");
+    const auto waitDiff=[&] {
+        const auto until=GetTickCount64()+5000;
+        while (!view.report->ready && GetTickCount64()<until) Sleep(1);
+        if (!view.report->ready) return false;
+        view.message(WM_TIMER,30,0);
+        return !view.scanning;
+    };
+    CHECK(waitDiff());
+    SendMessageW(edit,SCI_UNDO,0,0);
+    CHECK(controlText(edit)==L"one\nold A B\nend");
+    view.report=compare(L"a\r\nb",L"a\r\nb\r\nc");
+    for (int side=0;side<2;++side) view.loadDiff(side,*view.report->inputs[side]);
+    view.applyDiff();
+    view.mergeDiff(0,1);
+    CHECK(controlText(edit)==L"a\r\nb\r\nc" && waitDiff());
+    CHECK(view.report->text->changes.empty());
+    view.report=compare(L"x🙂\nkeep\nlast",L"y🙃\nkeep\nleft\nextra");
+    for (int side=0;side<2;++side) view.loadDiff(side,*view.report->inputs[side]);
+    view.applyDiff();
+    view.mergeDiff(1,2);
+    CHECK(controlText(view.diffEdit[1])==L"x🙂\nkeep\nlast" && waitDiff());
+    CHECK(view.report->text->changes.empty());
+    SendMessageW(view.diffEdit[1],SCI_UNDO,0,0);
+    CHECK(controlText(view.diffEdit[1])==L"y🙃\nkeep\nleft\nextra");
+    for (const auto pane:view.diffEdit) DestroyWindow(pane);
+    const DiffOptions jsonMode{.mode=DiffMode::Json};
+    const auto ordered=compare(LR"({"b":[1.0,{"x":"\u4e2d"}],"a":null})",
+        LR"({ "a":null, "b":[10e-1,{"x":"中"}] })",jsonMode);
+    CHECK(ordered->issue.empty() && ordered->text->changes.empty());
+    const auto fields=compare(LR"({"a.b":true,"user":{"age":25},"tags":["a","b"]})",
+        LR"({"user":{"age":26},"tags":["a","new","b"],"other":1})",jsonMode);
+    CHECK(fields->issue.empty() && fields->text->modified==1 && fields->text->inserted==2 && fields->text->removed==1);
+    const auto& paths=fields->text->json->paths;
+    CHECK(paths.size()==4 && paths[0]==LR"($["a.b"])" && paths[2]==L"$.tags[1]" && paths[3]==L"$.user.age");
+    CHECK(fields->text->bytes(0,fields->text->changes.back())=="25");
+    CHECK(fields->text->bytes(1,fields->text->changes.back())=="26");
+    CHECK(fields->text->diffReport(1,L"a",L"b").find("$.user.age")!=std::string::npos);
+    const auto escaped=compare(LR"({"x":"<script>&"})",LR"({"x":"<p>"})",jsonMode);
+    const auto html=escaped->text->diffReport(0,L"a",L"b");
+    CHECK(html.find("<script>")==std::string::npos && html.find("&lt;script&gt;&amp;")!=std::string::npos);
+    CHECK(compare(L"9007199254740992",L"9007199254740993",jsonMode)->text->modified==1);
+    CHECK(compare(L"true",LR"("true")",jsonMode)->text->modified==1);
+    CHECK(compare(L"[1,2]",L"[2,1]",jsonMode)->text->modified==2);
+    CHECK(compare(LR"({"a":1,"\u0061":2})",L"{}",jsonMode)->issue.find(tr(Text::JsonDuplicate))!=wstring::npos);
+    const auto invalid=compare(L"{}",L"{\r\n\"x\": ]}",jsonMode);
+    CHECK(invalid->text->json->errorSide==1 && invalid->text->json->errorPosition==8);
+    CHECK(invalid->issue.find(L"2:6")!=wstring::npos);
+    for (const auto token:{L"01",L"1.",L"1e",L"[1,]",L"true false",LR"("\u00G0")",L"{"})
+        CHECK(!compare(token,L"null",jsonMode)->issue.empty());
+    const auto patch=compare(L"a\nb\n",L"a\nc\n")->text->diffReport(2,L"x",L"x");
+    CHECK(patch=="--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
+    const auto exact=compare(L"abc",L"xby",{.mode=DiffMode::Characters});
+    CHECK(exact->text->changes.size()==2 && exact->text->changes.back().part[0].offset==2);
+    const auto raw=compare(L"中文",L"串文",{.mode=DiffMode::Bytes});
+    CHECK(raw->text->changes.size()==1);
+    const auto& byte=raw->text->changes[0];
+    CHECK(raw->text->bytes(0,byte)=="\xad" && raw->text->bytes(1,byte)=="\xb2");
+    CHECK(byte.part[0].start==0 && byte.part[0].end==3 && byte.part[0].offset==2);
+    const auto rawEnd=compare(L"x\r\n",L"x\n",{.mode=DiffMode::Bytes});
+    CHECK(rawEnd->text->changes.size()==1 && rawEnd->text->changes[0].part[0].offset==1);
+    CHECK(rawEnd->text->bytes(0,rawEnd->text->changes[0])=="\r");
+    const auto moved=compare(L"start\nmoved line\nmiddle\nrest",L"start\nmiddle\nrest\nmoved line");
+    CHECK(moved->text->rows[1].moved==4 && moved->text->rows[4].moved==1);
+    const auto large=compare(wstring(5000,L'a')+L"A"+wstring(6000,L'b')+L"B",wstring(5000,L'a')+L"X"+wstring(6000,L'b')+L"Y");
+    CHECK(large->text->changes.size()==2 && !large->text->coarse);
+    const auto inlineJob=compare(L"张三 | 25 | 北京 | 🙂",L"李四 | 26 | 上海 | 🙃");
+    CHECK(inlineJob->text->changes.size()==4);
+    CHECK(inlineJob->text->bytes(0,inlineJob->text->changes.back())=="🙂");
+    CHECK(inlineJob->text->bytes(1,inlineJob->text->changes.back())=="🙃");
+    const auto longJob=compare(wstring(95000,L'中')+L"A-tail",wstring(95000,L'中')+L"B-tail");
+    CHECK(longJob->text->changes.size()==1 && longJob->text->changes.front().part[0].offset==285000);
+    CHECK(compare(L"Ab c\n\nx",L"abC\nx",{true,false,true,true})->text->changes.empty());
+    CHECK(compare(L"test  ",L"test",{false,true})->text->changes.empty());
+    const auto eol=compare(L"a\r\nb",L"a\nb",{.compareEol=true});
+    CHECK(eol->text->changes.size()==1 && eol->text->bytes(0,eol->text->changes[0])=="\r\n");
+    CHECK(compare(L"",L"新增")->text->inserted==1);
+    std::ofstream(file,std::ios::binary)<<"\xef\xbb\xbf" "a\r\n🙂当前";
+    Analysis encoded;
+    encoded.tool=Tool::TextDiff;
+    encoded.root=file;
+    encoded.inputs[1]=std::make_shared<const wstring>(L"a\r\n🙂");
+    encoded.run();
+    CHECK(encoded.text->encodingChanged && encoded.text->changes.size()==1);
+    const auto& deletion=encoded.text->changes[0];
+    CHECK(deletion.part[0].offset==10 && deletion.part[0].start==7 && encoded.text->bytes(0,deletion)=="当前");
+    std::ofstream(file,std::ios::binary).write("\xff\xfe\x41\0\x42\0",6);
+    Analysis utf16;
+    utf16.tool=Tool::TextDiff;
+    utf16.root=file;
+    utf16.inputs[1]=std::make_shared<const wstring>(L"AC");
+    utf16.run();
+    CHECK(utf16.text->changes.size()==1 && utf16.text->changes[0].part[0].offset==4);
+    CHECK(utf16.text->bytes(0,utf16.text->changes[0])==std::string("B\0",2));
+    CHECK(TextComparison::encode(L"AB",utf16.text->files[0].get())==std::string("\xff\xfe\x41\0\x42\0",6));
+    CHECK(utf16.text->convertOffset(0,1,false)==4 && utf16.text->convertOffset(0,4,true)==1);
+    Analysis edited;
+    edited.tool=Tool::TextDiff;
+    edited.files[0]=utf16.text->files[0];
+    edited.inputs[0]=std::make_shared<const wstring>(L"A中B");
+    edited.inputs[1]=std::make_shared<const wstring>(L"A中C");
+    edited.run();
+    CHECK(edited.text->changes.size()==1 && edited.text->changes[0].part[0].offset==6);
+    CHECK(edited.text->bytes(0,edited.text->changes[0])==std::string("B\0",2));
+    std::ofstream(file,std::ios::binary)<<"\xef\xbb\xbf" "A";
+    Analysis bom;
+    bom.tool=Tool::TextDiff;
+    bom.root=file;
+    bom.options.mode=DiffMode::Bytes;
+    bom.inputs[1]=std::make_shared<const wstring>(L"A");
+    bom.run();
+    CHECK(bom.text->changes.size()==1 && bom.text->bytes(0,bom.text->changes.front())=="\xef\xbb\xbf");
+    CHECK(bom.text->changes.front().part[0].end==0);
+    fs::remove(file);
+    return true;
+}
+
+static bool firstDirectory(const Path& base) {
+    Window view;
+    view.hwnd=CreateWindowW(WC_STATICW,L"",WS_POPUP,0,0,1200,760,nullptr,nullptr,nullptr,nullptr);
+    view.tool=Tool::Computer;
+    auto& pane=view.pane();
+    pane.tabs.emplace_back(base);
+    pane.list=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_OWNERDATA,0,0,0,0,
+                            view.hwnd,reinterpret_cast<HMENU>(200),nullptr,nullptr);
+    for (int i=0;i<columnCount;++i) column(pane.list,i,L"",0);
+    pane.address=CreateWindowW(WC_EDITW,L"",WS_CHILD,0,0,0,0,view.hwnd,nullptr,nullptr,nullptr);
+    pane.filter=CreateWindowW(WC_EDITW,L"",WS_CHILD,0,0,0,0,view.hwnd,nullptr,nullptr,nullptr);
+    pane.empty=CreateWindowW(WC_STATICW,L"",WS_CHILD,0,0,0,0,view.hwnd,nullptr,nullptr,nullptr);
+    view.message(WM_TIMER,35,0);
+    CHECK(view.tool==Tool::Computer && !pane.scan && !pane.addressReady);
+    for (auto control:{pane.list,pane.address,pane.filter,pane.empty}) {
+        RECT r{};
+        CHECK(GetClientRect(control,&r) && !IsRectEmpty(&r));
+        CHECK(!(GetWindowLongPtrW(control,GWL_STYLE)&WS_VISIBLE));
+    }
+    CHECK(pane.width>0 && ListView_GetColumnWidth(pane.list,0)>0);
+
+    const auto root=base/L"first-directory";
+    fs::create_directory(root);
+    std::ofstream(root/L"z.txt")<<"z";
+    std::ofstream(root/L"a.txt")<<"a";
+    view.tool=Tool::Browse;
+    view.tab().setPath(root);
+    pane.loading=true;
+    pane.scan=std::make_shared<Scan>();
+    std::thread reader(readDirectory,view.hwnd,0,pane.scan,root,0,0,false,false,Query{},false);
+    const auto end=GetTickCount64()+5000;
+    while (GetTickCount64()<end) {
+        {
+            std::lock_guard guard(pane.scan->lock);
+            if (!pane.scan->pending.empty() && pane.scan->pending.back().finished) break;
+        }
+        Sleep(1);
+    }
+    pane.scan->cancel();
+    reader.join();
+    CHECK(pane.scan->pending.size()>=2);
+    pane.consume();
+    CHECK(!pane.loading && !pane.failed && pane.visible.size()==2 && ListView_GetItemCount(pane.list)==2);
+    CHECK(pane.visible.front()->path()==root/L"a.txt" && pane.visible.back()->path()==root/L"z.txt");
+    DestroyWindow(view.hwnd);
+    fs::remove_all(root);
+    return true;
+}
 
 static bool regression(const Path& base) {
     Window::data=base;
@@ -13,6 +712,9 @@ static bool regression(const Path& base) {
     window.log=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_OWNERDATA,0,0,600,150,
                              window.hwnd,nullptr,nullptr,nullptr);
     CHECK(window.log);
+    CHECK(firstDirectory(base));
+    CHECK(spaceMap(window.hwnd,base));
+    CHECK(textComparison(base,window.hwnd));
     const auto left=base/L"left",right=base/L"right";
     fs::create_directory(left);
     fs::create_directory(right);
@@ -513,6 +1215,6 @@ int wmain() {
     fs::remove_all(base);
     OleUninitialize();
     if (!passed) return 1;
-    std::puts("Passed: synchronization, cancellation, multi-window conflicts, retry, undo/redo, content search, parallel matching, MFT refill, filtered pagination, settings merging, index limits and cleanup, folder size priorities, deduplication and refill");
+    std::puts("Passed: first directory layout and listing, text comparison, byte offsets, Unicode highlighting, editor undo and folding, space map grouping and navigation, session results and rescan, synchronization, cancellation, multi-window conflicts, retry, undo/redo, content search, parallel matching, MFT refill, filtered pagination, settings merging, index limits and cleanup, folder size priorities, deduplication and refill");
     return 0;
 }

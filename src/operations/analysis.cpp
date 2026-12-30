@@ -1,6 +1,7 @@
 #include "analysis.h"
 #include "filesystem/remote.h"
 #include <unordered_map>
+#include <numeric>
 
 using SpaceItem=std::shared_ptr<const SpaceFile>;
 
@@ -27,6 +28,22 @@ void SpaceGroup::merge(const SpaceGroup& group,size_t limit) {
 void SpaceStats::merge(const SpaceStats& stats) {
     all.merge(stats.all,topLimit);
     for (size_t i=0;i<groups.size();++i) groups[i].merge(stats.groups[i],groupLimit);
+}
+
+void Analysis::orderSpace() {
+    spaceOrder.resize(rows.size());
+    std::iota(spaceOrder.begin(),spaceOrder.end(),size_t{0});
+    std::sort(spaceOrder.begin(),spaceOrder.end(),[&](size_t a,size_t b) {
+        if (rows[a].size!=rows[b].size) return rows[a].size>rows[b].size;
+        return rows[a].path<rows[b].path;
+    });
+    Bytes sum=0;
+    spaceEnds.clear();
+    spaceEnds.reserve(rows.size());
+    for (const auto index:spaceOrder) {
+        sum+=rows[index].size;
+        spaceEnds.push_back(sum);
+    }
 }
 
 namespace {
@@ -137,7 +154,7 @@ struct SpaceCollector {
         const auto record=[&](SpaceGroup& group,size_t limit) {
             ++group.count;
             group.bytes+=size;
-            if (!size || (group.ranked.size()==limit && size<=group.ranked.front()->size)) return;
+            if (group.ranked.size()==limit && size<=group.ranked.front()->size) return;
             if (!item) item=std::make_shared<SpaceFile>(folder/name,size,modified);
             group.add(item,limit);
         };
@@ -284,12 +301,16 @@ void measureSpace(Analysis& job) {
     vector<ToolRow> batch;
     size_t index=0, skipped=0;
     const auto publish=[&] {
-        std::lock_guard guard(job.batchLock);
-        for (auto& row:batch) job.pending.added.push_back(std::move(row));
-        batch.clear();
-        job.pending.skipped+=skipped;
-        skipped=0;
-        direct.publish(job.pending);
+        const bool first=index && index==batch.size();
+        {
+            std::lock_guard guard(job.batchLock);
+            for (auto& row:batch) job.pending.added.push_back(std::move(row));
+            batch.clear();
+            job.pending.skipped+=skipped;
+            skipped=0;
+            direct.publish(job.pending);
+        }
+        if (first) job.notifySpace();
     };
     const auto error=readFolder(job,job.root,skipped,[&](LPCWSTR name,Bytes size,DWORD flags,FILETIME modified) {
         ToolRow row{job.root/name,{},size,0,flags};
@@ -511,9 +532,26 @@ void Analysis::retryFolders(vector<Path> paths) {
     ready=true;
 }
 
-void TextComparison::align(const std::atomic_bool& cancelled) {
-    const auto& left=lines[0];
-    const auto& right=lines[1];
+void TextComparison::align(const std::atomic_bool& cancelled,const TextComparison* previous) {
+    const bool normalize=options.ignoreCase || options.ignoreSpace || options.ignoreTrailing;
+    vector<wstring> normalized[2];
+    vector<std::wstring_view> keys[2];
+    if (normalize) {
+        for (int side=0;side<2;++side) {
+            normalized[side].reserve(lines[side].size());
+            keys[side].reserve(lines[side].size());
+            for (const auto value:lines[side]) {
+                if (cancelled) return;
+                auto& key=normalized[side].emplace_back(value);
+                if (options.ignoreTrailing) key.resize(key.find_last_not_of(L" \t")+1);
+                if (options.ignoreSpace) std::erase_if(key,[](wchar_t c){return iswspace(c)!=0;});
+                if (options.ignoreCase) CharLowerBuffW(key.data(),DWORD(key.size()));
+                keys[side].push_back(key);
+            }
+        }
+    }
+    const auto& left=normalize?keys[0]:lines[0];
+    const auto& right=normalize?keys[1]:lines[1];
     const int n=int(left.size()),m=int(right.size());
     rows.reserve(std::max(n,m));
     int start=0;
@@ -531,12 +569,12 @@ void TextComparison::align(const std::atomic_bool& cancelled) {
     struct Match { int left,right,previous; };
     vector<Match> matches;
     vector<int> tails;
-    std::unordered_map<std::wstring_view,vector<int>> positions;
-    for (int j=start;j<b && !cancelled;++j) positions[right[j]].push_back(j);
+    std::unordered_map<std::wstring_view,vector<int>> matchesByLine;
+    for (int j=start;j<b && !cancelled;++j) matchesByLine[right[j]].push_back(j);
     const size_t maxRepeats=std::clamp(1000000/std::max(1,a-start),8,256);
     for (int i=start;i<a && !cancelled;++i) {
-        const auto found=positions.find(left[i]);
-        if (found==positions.end() || found->second.size()>maxRepeats) continue;
+        const auto found=matchesByLine.find(left[i]);
+        if (found==matchesByLine.end() || found->second.size()>maxRepeats) continue;
         const auto& offsets=found->second;
         for (auto pos=offsets.rbegin();pos!=offsets.rend();++pos) {
             const auto end=std::lower_bound(tails.begin(),tails.end(),*pos,
@@ -555,6 +593,12 @@ void TextComparison::align(const std::atomic_bool& cancelled) {
     for (int i=int(tails.size())-1;i>0;--i) tails[i-1]=matches[tails[i]].previous;
     int x=start,y=start;
     const auto gap=[&](int stopLeft,int stopRight) {
+        if (x<stopLeft && y<stopRight && (stopLeft-x>1 || stopRight-y>1)) {
+            pairLines(x,y,stopLeft,stopRight,cancelled);
+            x=stopLeft;
+            y=stopRight;
+            return;
+        }
         while (x<stopLeft && y<stopRight) {
             const bool changed=left[x]!=right[y];
             rows.push_back({x++,y++,changed});
@@ -575,25 +619,79 @@ void TextComparison::align(const std::atomic_bool& cancelled) {
     }
     gap(a,b);
     while (x<n) rows.push_back({x++,y++,false});
+    if (!cancelled) refine(cancelled,previous);
+}
+
+void Analysis::notifySpace() const {
+    if (const auto target=spaceTarget.load())
+        PostMessageW(target,SpaceBatchReady,reinterpret_cast<WPARAM>(this),0);
 }
 
 void Analysis::run() {
     if (tool==Tool::TextDiff) {
         text=std::make_unique<TextComparison>();
-        for (int side=0;side<2 && !cancelled;++side) {
+        text->options=options;
+        if (options.mode==DiffMode::Bytes) {
+            text->options={.compareEol=true,.compareEncoding=true,.mode=DiffMode::Bytes};
+        }
+        const bool json=options.mode==DiffMode::Json;
+        if (json) text->options={.mode=DiffMode::Json};
+        text->files=files;
+        bool paged=bool(book);
+        for (int side=0;side<2 && !cancelled && !paged;++side) {
+            if (!hasText(side)) continue;
             const auto& path=side?right:root;
-            const auto status=text->read(side,path,cancelled);
-            if (status==Text::Completed) continue;
-            issue=path.filename().native()+L"    "+tr(status);
+            if (inputs[side] && inputs[side]->size()>TextComparison::maxBytes/3 &&
+                WideCharToMultiByte(CP_UTF8,0,inputs[side]->data(),int(inputs[side]->size()),nullptr,0,nullptr,nullptr)>TextComparison::maxBytes) {
+                paged=true;
+                break;
+            }
+            if (json && inputs[side]) continue;
+            const auto status=inputs[side]?text->split(side,*inputs[side],cancelled):text->read(side,path,cancelled);
+            if (status==Text::Completed) {
+                if (inputs[side] && path.empty() && files[side]) {
+                    const auto& format=files[side];
+                    auto encoded=TextComparison::encode(*inputs[side],format.get());
+                    text->files[side].reset();
+                    if (encoded) text->files[side]=std::make_shared<TextComparison::File>(
+                        std::move(*encoded),format->code,format->bom);
+                }
+                if (text->options.mode==DiffMode::Bytes && !text->files[side]) {
+                    auto source=std::make_shared<TextComparison::File>();
+                    source->bytes=*TextComparison::encode(*inputs[side],nullptr);
+                    text->files[side]=std::move(source);
+                }
+                continue;
+            }
+            if (status==Text::DiffLimit) {
+                paged=true;
+                break;
+            }
+            const auto source=path.empty()?wstring(tr(side?Text::DiffRight:Text::DiffLeft)):path.filename().native();
+            issue=source+L"    "+tr(status);
             break;
         }
-        if (issue.empty() && !cancelled) text->align(cancelled);
+        if (paged && !cancelled) {
+            const auto rules=text->options;
+            text=std::make_unique<TextComparison>();
+            text->options=rules;
+            if (json) previewLarge=true;
+            const auto status=comparePages();
+            if (status!=Text::Completed) issue=tr(status);
+            if (json && issue.empty()) issue=tr(Text::JsonLimit);
+        }
+        if (issue.empty() && !cancelled && hasText(0) && hasText(1) && !(book && book->preview)) {
+            if (json) text->compareJson(inputs,cancelled,issue);
+            if (!json) text->align(cancelled,previousDiff?previousDiff->text.get():nullptr);
+        }
+        previousDiff.reset();
         ready=true;
         return;
     }
     if (tool==Tool::Space) {
         measureSpace(*this);
         ready=true;
+        notifySpace();
         return;
     }
     if (tool==Tool::Tags) {

@@ -167,6 +167,7 @@ void applyTheme(int mode) {
         }
         const BOOL dark=night;
         DwmSetWindowAttribute(target,20,&dark,sizeof(dark));
+        if (w.tool==Tool::TextDiff) w.layoutTool();
         RedrawWindow(target,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
         return TRUE;
     },0);

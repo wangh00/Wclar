@@ -8,6 +8,17 @@
 #include <winrt/base.h>
 #include <fstream>
 
+wstring readOpenClipboardText(size_t limit) {
+    const auto contents=GetClipboardData(CF_UNICODETEXT);
+    if (!contents) return {};
+    const auto value=static_cast<LPCWSTR>(GlobalLock(contents));
+    if (!value) return {};
+    const auto length=wcsnlen(value,std::min(limit,GlobalSize(contents)/sizeof(wchar_t)));
+    wstring text(value,length);
+    GlobalUnlock(contents);
+    return text;
+}
+
 void Window::pasteContent(const Path& destination) {
     const bool image=IsClipboardFormatAvailable(CF_BITMAP);
     if (isRemote(destination) || (!image && !IsClipboardFormatAvailable(CF_UNICODETEXT)))
@@ -16,14 +27,7 @@ void Window::pasteContent(const Path& destination) {
     HBITMAP bitmap{};
     wstring text;
     if (image) bitmap=static_cast<HBITMAP>(CopyImage(GetClipboardData(CF_BITMAP),IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION));
-    if (!image) {
-        const auto contents=GetClipboardData(CF_UNICODETEXT);
-        const auto value=static_cast<LPCWSTR>(GlobalLock(contents));
-        if (value) {
-            text.assign(value,wcsnlen(value,GlobalSize(contents)/sizeof(wchar_t)));
-            GlobalUnlock(contents);
-        }
-    }
+    if (!image) text=readOpenClipboardText();
     CloseClipboard();
     if (!bitmap && text.empty()) return showError(hwnd,tr(Text::NothingToPaste));
     SYSTEMTIME now;

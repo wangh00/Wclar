@@ -15,9 +15,7 @@ constexpr Text columns[][4]{
     {Text::RelativePath,Text::Comparison,Text::LeftSize,Text::RightSize},
     {Text::Name,Text::SpaceMeasured,Text::SpaceShare,Text::SpaceChart},
     {},
-    {Text::Name,Text::Type,Text::Size,Text::ParentFolder},
-    {},
-    {Text::LineNums,Text::DiffLeft,Text::LineNums,Text::DiffRight}
+    {Text::Name,Text::Type,Text::Size,Text::ParentFolder}
 };
 
 }
@@ -90,8 +88,33 @@ void Window::hint(Command action) {
         tip=levels?path.native():wstring(tr(Text::SpacePath))+L"  Ctrl+L";
         break;
     }
-    case PickRoot: tip=tool==Tool::Space?tr(Text::ChooseScan):report->root.native(); break;
-    case PickRight: tip=report->right.native(); break;
+    case DiffMenu: tip=tr(Text::DiffSettings); break;
+    case DiffCopyPath: tip=tr(Text::JsonCopyPath); break;
+    case DiffOriginal: tip=tr(Text::JsonOriginal); break;
+    case DiffExport: tip=tr(Text::DiffExportTitle); break;
+    case DiffBlock: tip=tr(Text::DiffByBlock); break;
+    case DiffList: tip=tr(Text::DiffListTitle); break;
+    case DiffSelect:
+        if (!scanning && !diffDirty && diffView.current>=0) tip=diffSummary(hits[hover].index);
+        break;
+    case DiffChapter: tip=tr(hits[hover].index<0?Text::DiffBackPage:Text::DiffNextPage); break;
+    case DiffSkip: tip=tr(hits[hover].index<0?Text::DiffBackChange:Text::DiffNextChange); break;
+    case DiffOpen: tip=tr(Text::DiffLocal); break;
+    case DiffSwap: tip=tr(Text::SwapViews); break;
+    case DiffBytes: tip=tr(Text::DiffDetail); break;
+    case DiffApply: tip=tr(hits[hover].index%2?Text::DiffTakeLeft:Text::DiffTakeRight); break;
+    case DiffModeMenu: tip=tr(Text::DiffMode); break;
+    case DiffSave: tip=tr(diffView.formatted?Text::JsonSaveSource:hits[hover].index?Text::DiffSaveRight:Text::DiffSaveLeft); break;
+    case DiffFind: tip=tr(Text::DiffFind); break;
+    case DiffPage: tip=tr(hits[hover].index<0?Text::DiffPagePrev:Text::DiffPageNext); break;
+    case PickRoot:
+    case PickRight: {
+        const bool right=action==PickRight;
+        tip=(right?report->right:report->root).native();
+        if (tool==Tool::Space) tip=tr(Text::ChooseScan);
+        if (tool==Tool::TextDiff && tip.empty()) tip=tr(right?Text::PickRightFile:Text::PickLeftFile);
+        break;
+    }
     default: tip.clear();
     }
 }
@@ -120,7 +143,15 @@ void Window::showTool(Tool next,Path left,Path right) {
             if (files.size()==1) (i?right:left)=files.front();
         }
     }
-    if (next==Tool::Space && isRemote(tab().path)) return showError(hwnd,tr(Text::RemoteUnsupported));
+    if (next==Tool::Space && left.empty()) {
+        if (tool!=Tool::Browse || tab().path==spaceBrowsePath) left=lastSpaceRoot;
+        if (left.empty() && tool==Tool::Computer) left=places.front().path;
+    }
+    if (next==Tool::Space && isRemote(left.empty()?tab().path:left)) return showError(hwnd,tr(Text::RemoteUnsupported));
+    if (tool==Tool::Computer && next==Tool::Browse) {
+        KillTimer(hwnd,35);
+        pressMotion={};
+    }
     if (tool==Tool::Shell) closeShell();
     if (tool==Tool::Browse) {
         paired=false;
@@ -137,7 +168,16 @@ void Window::showTool(Tool next,Path left,Path right) {
     hover=-1;
     resetTabInteraction();
     hint(ShowTool);
+    if (tool==Tool::TextDiff) {
+        KillTimer(hwnd,33);
+        diffDirty=0;
+        KillTimer(hwnd,34);
+        diffView={};
+        for (auto& edit:diffEdit) DestroyWindow(std::exchange(edit,nullptr));
+    }
     if (tool==Tool::Space) {
+        lastSpaceRoot=report->ready && !report->issue.empty()?Path{}:report->root;
+        spaceBrowsePath=tab().path;
         ListView_SetItemCount(results,0);
         spaceFiles.clear();
         spaceGroup=-1;
@@ -146,6 +186,8 @@ void Window::showTool(Tool next,Path left,Path right) {
         spacePlot=spaceOrigin={};
         spaceReturn.clear();
         spaceMarks.clear();
+        spaceLevels.clear();
+        spaceVisits.clear();
         spaceHot=spacePressed=-1;
         spaceMotion=spaceHover=spaceNumber=graphMotion={};
     }
@@ -153,6 +195,10 @@ void Window::showTool(Tool next,Path left,Path right) {
     cardCursor=-1;
     revealTree.clear();
     tool=next;
+    if (tool==Tool::TextDiff) {
+        static_cast<DiffSettings&>(diffView)=diffSettings;
+        diffView.details=diffView.options.mode==DiffMode::Bytes;
+    }
     reportFilter=0;
     filterFrom=0;
     if (tool==Tool::Browse || tool==Tool::Computer || tool==Tool::Shell) {
@@ -173,64 +219,129 @@ void Window::showTool(Tool next,Path left,Path right) {
             panes[i].entering=true;
             start(i);
         }
-        focus(active);
+        SetFocus(pane().list);
         return;
     }
     const auto& root=tool==Tool::Compare?panes[0].current().path:tab().path;
     beginReport(left.empty() && tool!=Tool::TextDiff?root:left,right);
     layout();
+    if (tool==Tool::TextDiff) {
+        SetFocus(diffEdit[report->hasText(0) && !report->hasText(1)]);
+        return;
+    }
     SetFocus(results);
 }
 
-void Window::releaseReport(bool keepHistory) {
+void Window::releaseReport() {
     if (!report) return;
     if (report->tool==Tool::Space) {
+        stopSpaceSelection();
         if (skippedDialog) EndDialog(std::exchange(skippedDialog,nullptr),IDCANCEL);
         std::erase(spaceWindows,this);
-        if (spaceWindows.empty() && !keepHistory) spaceHistory.clear();
     }
-    if (scanning && std::ranges::none_of(spaceWindows,[&](Window* peer){return peer->report==report;}))
-        report->cancelled=true;
+    if (scanning) {
+        const auto next=std::ranges::find(spaceWindows,report,&Window::report);
+        if (next==spaceWindows.end()) report->cancelled=true;
+        report->spaceTarget=next==spaceWindows.end()?nullptr:(*next)->hwnd;
+    }
     scanning=false;
     report.reset();
 }
 
-void Window::beginReport(Path root,Path right) {
+void Window::compareEdits(bool reload,int picked,Path file) {
+    KillTimer(hwnd,33);
+    const bool formatted=diffView.formatted;
+    if (formatted) jsonView(false);
+    if (picked>=0) diffView.anchor=-1;
+    if (picked<0 && !formatted && !scanning && report->text && diffView.current>=0) {
+        const auto& change=report->text->changes[diffView.current];
+        diffView.anchor=change.part[diffView.side].start;
+    }
+    Path paths[]{report->root,report->right};
+    auto inputs=report->inputs;
+    for (int side=0;side<2;++side) {
+        if (side==picked) {
+            diffView.source[side].clear();
+            paths[side]=std::move(file);
+            inputs[side].reset();
+            diffView.files[side].reset();
+            loadDiff(side,L"");
+            continue;
+        }
+        if (diffDirty&(1u<<side)) {
+            paths[side].clear();
+            auto value=controlText(diffEdit[side]);
+            inputs[side]=std::make_shared<const wstring>(std::move(value));
+            continue;
+        }
+        if (reload && !paths[side].empty()) inputs[side].reset();
+    }
+    diffDirty=0;
+    if (picked>=0) reportFilter=0;
+    beginReport(std::move(paths[0]),std::move(paths[1]),false,std::move(inputs),-1,!reload && (!diffView.book || diffView.book->preview));
+}
+
+void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::Inputs inputs,int page,bool previewLarge) {
     KillTimer(hwnd,30);
+    if (tool==Tool::TextDiff && diffView.formatted) jsonView(false);
+    const auto previous=tool==Tool::TextDiff && !scanning && report && report->text &&
+        !report->cancelled && report->issue.empty()?report:nullptr;
     ListView_SetItemCount(results,0);
-    releaseReport(tool==Tool::Space);
+    releaseReport();
     rowIndex.clear();
     spaceFiles.clear();
     cachedSpace=false;
     countedFolders=totalFolders=0;
     if (tool==Tool::Space) {
         spaceHot=spacePressed=-1;
+        spaceHotCount=1;
+        scanSeconds=0;
+        spaceLevels.clear();
+        while (!spaceVisits.empty() && root!=spaceVisits.back().folder.parent_path() &&
+               !under(root,spaceVisits.back().folder)) spaceVisits.pop_back();
         spaceFrom=0;
         spaceMarks.clear();
         spaceWindows.push_back(this);
         for (const auto peer:spaceWindows) {
-            if (!peer->scanning || peer->report->hidden!=hidden || _wcsicmp(peer->report->root.c_str(),root.c_str())) continue;
+            if (!peer->scanning || peer->report->superseded || !peer->report->matchesSpace(root,hidden)) continue;
+            if (forceSpace) {
+                peer->report->superseded=true;
+                continue;
+            }
             report=peer->report;
             scanning=true;
             scanStarted=peer->scanStarted;
+            scanSeconds=peer->scanSeconds;
             countedFolders=peer->countedFolders;
             totalFolders=peer->totalFolders;
-            displaySpace(true);
+            displaySpace(false);
+            refreshReport();
             SetTimer(hwnd,30,100,nullptr);
             return;
         }
-        const auto now=GetTickCount64();
-        std::erase_if(spaceHistory,[&](const auto& previous) {
-            return now-previous->measured>300000;
-        });
-        for (const auto& previous:spaceHistory) {
-            if (previous->hidden!=hidden || _wcsicmp(previous->root.c_str(),root.c_str())) continue;
-            report=previous;
-            scanning=false;
+        if (forceSpace) {
+            std::erase_if(spacePrefetch,[&](const auto& previous) {
+                return under(previous->root,root) || under(root,previous->root);
+            });
+        }
+        if (!forceSpace) {
+            const auto matches=[&](const auto& previous){return previous->matchesSpace(root,hidden);};
+            const auto child=std::ranges::find_if(spacePrefetch,matches);
+            if (child!=spacePrefetch.end()) {
+                spaceHistory.push_front(std::move(*child));
+                spacePrefetch.erase(child);
+            }
+            const auto saved=std::ranges::find_if(spaceHistory,matches);
+            if (saved!=spaceHistory.end()) report=*saved;
+        }
+        if (report) {
             cachedSpace=true;
             play(graphMotion,550);
             play(spaceNumber,430);
-            displaySpace(true);
+            play(spaceMotion,220);
+            displaySpace(false);
+            if (ListView_GetItemCount(results)) enterList(results);
+            refreshReport();
             return;
         }
     }
@@ -239,9 +350,20 @@ void Window::beginReport(Path root,Path right) {
     report->root=std::move(root);
     report->right=std::move(right);
     report->hidden=hidden;
-    if (tool==Tool::TextDiff && (report->root.empty() || report->right.empty())) {
-        refreshReport();
-        return;
+    if (tool==Tool::TextDiff) {
+        if (page>=0) report->book=diffView.book;
+        report->page=page;
+        report->previewLarge=previewLarge;
+        if (!diffView.book) report->previousDiff=previous;
+        report->inputs=std::move(inputs);
+        report->options=diffView.options;
+        report->files=diffView.files;
+        diffView.current=-1;
+        const bool loadFile=(!report->root.empty() && !report->inputs[0]) || (!report->right.empty() && !report->inputs[1]);
+        if (!loadFile && !report->inputs[0] && !report->inputs[1]) {
+            report->previousDiff.reset();
+            return applyDiff();
+        }
     }
     if (tool==Tool::Compare) {
         report->quick=quickCompare;
@@ -255,7 +377,7 @@ void Window::beginReport(Path root,Path right) {
     }
     scanning=true;
     displayedScanned=displayedChecked=0;
-    if (tool==Tool::Space) displaySpace(true);
+    if (tool==Tool::Space) report->spaceTarget=hwnd;
     scanStarted=GetTickCount64();
     std::thread(&Analysis::run,report).detach();
     SetTimer(hwnd,30,100,nullptr);
@@ -270,12 +392,41 @@ void Window::refreshReport() {
 void Window::displayRows() {
     ListView_SetItemCount(results,0);
     rowIndex.clear();
-    if (tool==Tool::TextDiff && report->text && !report->cancelled && report->issue.empty()) {
-        const auto& diff=*report->text;
-        if (!diff.inserted && !diff.removed && !diff.modified) reportFilter=0;
-        const auto& rows=diff.rows;
-        for (size_t i=0;i<rows.size();++i)
-            if (!reportFilter || rows[i].changed) rowIndex.push_back(i);
+    if (tool==Tool::TextDiff) {
+        if (!report->cancelled && report->text) {
+            const auto& diff=*report->text;
+            const bool paged=bool(diffView.book);
+            diffView.book=report->book;
+            diffView.chapter=std::max(0,report->page);
+            for (int side=0;side<2;++side) {
+                diffView.origin[side]=diffView.lineBase[side]=0;
+                if (report->book) {
+                    const auto start=report->book->starts[report->page][side];
+                    diffView.origin[side]=start.raw;
+                    diffView.lineBase[side]=start.line;
+                    diffView.source[side]=side?report->right:report->root;
+                    if (diff.content[side]) loadDiff(side,*diff.content[side]);
+                    continue;
+                }
+                if (paged && report->inputs[side]) loadDiff(side,*report->inputs[side]);
+                if (!diff.content[side]) continue;
+                report->inputs[side]=diff.content[side];
+                diffView.files[side]=diff.json && report->issue.empty()?diff.json->sources[side]:diff.files[side];
+                diffView.source[side]=side?report->right:report->root;
+                loadDiff(side,*diff.content[side]);
+            }
+            if (diff.json && report->issue.empty()) jsonView(true);
+            if (paged!=bool(diffView.book)) layoutDiff();
+            if (diff.changes.empty()) reportFilter=0;
+        }
+        applyDiff();
+        if (report->cancelled || !report->issue.empty()) diffView.jump.clear();
+        if (!report->cancelled && report->text && report->text->json) {
+            if (diffView.current>=0) selectChange(diffView.current,true);
+        }
+        if (!diffView.jump.empty()) return jumpDiff(std::exchange(diffView.jump,{}));
+        if (diffView.book && diffView.current>=0) selectChange(diffView.current,true);
+        return;
     }
     for (size_t i=0;i<report->rows.size();++i) {
         const auto diff=report->rows[i].difference;
@@ -306,8 +457,8 @@ void Window::layoutTool() {
     }
     reportY=px(tool==Tool::Space?264:198);
     if (tool==Tool::Tags) reportY=px(132);
-    if (tool==Tool::TextDiff) reportY=px(162);
     const int span=content.right-content.left-px(32);
+    if (tool==Tool::TextDiff) return layoutDiff();
     const bool showChart=tool==Tool::Space && !spaceCompact && span>=px(780) && content.bottom-reportY>=px(274);
     const int chart=showChart?std::min(span*53/100,span-px(fileRanking()?466:404)):0;
     const int width=span-chart;
@@ -326,10 +477,6 @@ void Window::layoutTool() {
     const int last=stats?px(110):std::max(px(132),available*40/100);
     int sizes[]{available-last-px(202),px(98),px(104),last};
     const auto* headers=columns[int(tool)];
-    if (tool==Tool::TextDiff) {
-        sizes[0]=sizes[2]=px(76);
-        sizes[1]=sizes[3]=available/2-px(76);
-    }
     if (tool==Tool::Space) {
         static constexpr Text files[]{Text::Name,Text::Size,Text::Modified,Text::ParentFolder};
         static constexpr Text types[]{Text::Type,Text::SpaceMeasured,Text::SpaceShare,Text::SpaceLargestName};
@@ -403,7 +550,7 @@ void Window::drawTool(HDC dc) {
     const bool compare=tool==Tool::Compare;
     const bool compactHeader=(compare || tool==Tool::TextDiff) && width<px(650);
     const int scanWidth=px(compactHeader?40:108);
-    const int titleRight=edge-scanWidth-px(compare?110:8);
+    const int titleRight=edge-scanWidth-px(compare?110:tool==Tool::TextDiff?58:8);
     if (compare)
         button(dc,{left+px(120),px(10),titleRight,px(48)},CompareOptions,active,0,L"\uE713",
                tr(quickCompare?Text::QuickCompare:Text::DeepCompare));
@@ -413,45 +560,7 @@ void Window::drawTool(HDC dc) {
         return drawComputer(dc);
     }
     const auto& job=*report;
-    if (tool==Tool::TextDiff) {
-        const int center=left+width/2;
-        const bool chosen=!job.root.empty() && !job.right.empty();
-        const bool ready=chosen && !scanning && !job.cancelled && job.issue.empty();
-        const bool changed=ready && (job.text->modified || job.text->inserted || job.text->removed);
-        button(dc,{edge-scanWidth,px(10),edge,px(48)},scanning?CancelScan:ScanAgain,active,0,
-               scanning?L"\uE711":L"\uE72C",compactHeader?L"":tr(scanning?Text::Stop:Text::DiffAgain),false,chosen);
-        for (int i=0;i<2;++i) {
-            const auto& path=i?job.right:job.root;
-            const RECT box{i?center+px(5):left,px(62),i?right:center-px(5),px(102)};
-            button(dc,box,i?PickRight:PickRoot,active,0,L"\uE8A5",
-                   path.empty()?tr(i?Text::PickRightFile:Text::PickLeftFile):path.native());
-        }
-        const int controls=right-px(304);
-        if (changed) {
-            button(dc,{controls,px(113),controls+px(112),px(149)},FilterReport,active,!reportFilter,L"",tr(Text::DiffOnly),reportFilter);
-            button(dc,{right-px(186),px(113),right-px(95),px(149)},LocateItem,active,0,L"\uE70E",tr(Text::DiffPrev),false);
-            button(dc,{right-px(93),px(113),right,px(149)},LocateRight,active,0,L"\uE70D",tr(Text::DiffNext),false);
-        }
-        wstring status;
-        if (!chosen) status=tr(Text::DiffHint);
-        if (scanning) status=tr(Text::Reading);
-        if (job.cancelled) status=tr(Text::ScanStopped);
-        if (!scanning && !job.issue.empty()) status=job.issue;
-        if (ready && !changed) status=tr(Text::DiffSame);
-        if (changed) {
-            const auto& diff=*job.text;
-            status=tr(Text::DiffAdded)+wstring(L" ")+to_wstring(diff.inserted)+L"    "+tr(Text::DiffRemoved)+L" "+
-                to_wstring(diff.removed)+L"    "+tr(Text::DiffModified)+L" "+to_wstring(diff.modified);
-        }
-        label(dc,{left,px(112),changed?controls-px(6):right,px(150)},status,captionFont,ink);
-        fill(dc,{content.left,content.bottom,content.right,content.bottom+1},line);
-        if (ready) {
-            const auto counts=tr(Text::LeftPane)+wstring(L"  ")+to_wstring(job.text->lines[0].size())+
-                L"      "+tr(Text::RightPane)+L"  "+to_wstring(job.text->lines[1].size());
-            label(dc,{left,content.bottom,right,content.bottom+px(32)},counts,captionFont,muted);
-        }
-        return;
-    }
+    if (tool==Tool::TextDiff) return drawDiff(dc);
     const auto selected=ListView_GetSelectedCount(results);
     const auto scanLabel=tagged?tr(Text::Refresh):tr(Text::Rescan);
     const auto scanTitle=scanning?tr(Text::Stop):scanLabel;
@@ -517,99 +626,9 @@ void Window::drawTool(HDC dc) {
     label(dc,{left,content.bottom,right,content.bottom+px(32)},footer,captionFont,muted);
 }
 
-static INT_PTR CALLBACK textLineProc(HWND dialog,UINT msg,WPARAM w,LPARAM l) {
-    if (msg==WM_INITDIALOG) {
-        const auto& owner=*reinterpret_cast<Window*>(l);
-        const auto& diff=*owner.report->text;
-        const int index=ListView_GetNextItem(owner.results,-1,LVNI_FOCUSED);
-        const auto& row=diff.rows[owner.rowIndex[index]];
-        SetWindowTextW(dialog,tr(Text::TextDiff));
-        SetDlgItemTextW(dialog,IDCANCEL,tr(Text::Close));
-        for (int side=0;side<2;++side) {
-            const auto number=side?row.right:row.left;
-            const auto edit=GetDlgItem(dialog,side?ID_COMPARE_RIGHT:ID_COMPARE_LEFT);
-            const auto label=side?ID_LABEL_RIGHT:ID_LABEL_LEFT;
-            const auto& path=side?owner.report->right:owner.report->root;
-            const auto lineNumber=number<0?L"—":to_wstring(number+1);
-            SetDlgItemTextW(dialog,label,(lineNumber+L"    "+path.filename().native()).c_str());
-            if (number<0) continue;
-            SendMessageW(edit,WM_SETFONT,WPARAM(owner.mono),FALSE);
-            SetWindowTextW(edit,wstring(diff.lines[side][number]).c_str());
-        }
-        SetFocus(GetDlgItem(dialog,IDCANCEL));
-        return FALSE;
-    }
-    if (msg!=WM_COMMAND || LOWORD(w)!=IDCANCEL) return FALSE;
-    EndDialog(dialog,IDCANCEL);
-    return TRUE;
-}
-
 LRESULT Window::toolNotify(NMHDR* header) {
     if (tool==Tool::Space) return spaceNotify(header);
-    if (tool==Tool::TextDiff) {
-        if (header->code==LVN_ITEMACTIVATE && ListView_GetNextItem(results,-1,LVNI_FOCUSED)>=0) {
-            DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_TEXT_LINE),hwnd,textLineProc,LPARAM(this));
-            return 0;
-        }
-        if (header->code==NM_CUSTOMDRAW) {
-            auto& draw=reinterpret_cast<NMLVCUSTOMDRAW*>(header)->nmcd;
-            if (draw.dwDrawStage==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-            if (draw.dwDrawStage!=CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
-            const int i=int(draw.dwItemSpec);
-            const auto& diff=*report->text;
-            const auto& row=diff.rows[rowIndex[i]];
-            const bool selected=ListView_GetItemState(results,i,LVIS_SELECTED)!=0;
-            const bool hot=hoverList==results && hoverRow==i;
-            const auto background=selected?selectionTint():hot?pale:white;
-            RECT box=draw.rc;
-            SetBkMode(draw.hdc,TRANSPARENT);
-            for (int side=0;side<2;++side) {
-                const int number=side?row.right:row.left;
-                const bool marked=row.changed && number>=0;
-                const int gutter=ListView_GetColumnWidth(results,side*2);
-                const int next=box.left+gutter+ListView_GetColumnWidth(results,side*2+1);
-                box.right=next;
-                const auto tint=side?(night?RGB(23,61,43):RGB(227,247,234)):(night?RGB(71,37,41):RGB(255,235,235));
-                const auto color=side?(night?RGB(123,225,161):RGB(20,121,68)):(night?RGB(255,156,158):RGB(181,53,57));
-                fill(draw.hdc,box,marked && !selected?tint:background);
-                if (marked) fill(draw.hdc,{box.left,box.top,box.left+px(3),box.bottom},color);
-                if (side) fill(draw.hdc,{box.left,box.top,box.left+1,box.bottom},line);
-                if (number>=0) {
-                    const auto prefix=marked?(side?L"+ ":L"− "):L"";
-                    label(draw.hdc,{box.left,box.top,box.left+gutter-px(9),box.bottom},
-                          prefix+to_wstring(number+1),mono,marked?color:muted,DT_RIGHT);
-                    box.left+=gutter+px(6);
-                    box.right-=px(6);
-                    const auto text=diff.lines[side][number].substr(0,4096);
-                    SelectObject(draw.hdc,mono);
-                    SetTextColor(draw.hdc,ink);
-                    DrawTextW(draw.hdc,text.data(),int(text.size()),&box,
-                        DT_NOPREFIX|DT_SINGLELINE|DT_VCENTER|DT_EXPANDTABS|DT_END_ELLIPSIS);
-                }
-                box.left=next;
-            }
-            return CDRF_SKIPDEFAULT;
-        }
-        if (header->code==LVN_GETDISPINFOW) {
-            auto& item=reinterpret_cast<NMLVDISPINFOW*>(header)->item;
-            if (!(item.mask&LVIF_TEXT)) return 0;
-            const auto& diff=*report->text;
-            const auto& row=diff.rows[rowIndex[item.iItem]];
-            const int side=item.iSubItem/2;
-            const int number=side?row.right:row.left;
-            item.pszText[0]=0;
-            if (number<0) return 0;
-            if (!(item.iSubItem%2)) {
-                lstrcpynW(item.pszText,to_wstring(number+1).c_str(),item.cchTextMax);
-                return 0;
-            }
-            const auto text=diff.lines[side][number];
-            const auto length=std::min(int(text.size()),item.cchTextMax-1);
-            std::copy_n(text.data(),length,item.pszText);
-            item.pszText[length]=0;
-        }
-        return 0;
-    }
+    if (tool==Tool::TextDiff) return 0;
     if (header->code==NM_CUSTOMDRAW) {
         auto& draw=*reinterpret_cast<NMLVCUSTOMDRAW*>(header);
         const auto result=styleRows(draw);
@@ -1066,22 +1085,8 @@ void Window::toolCommand(Command action,int index) {
         return tagMenu(point,false);
     }
     if (action==ShowTool) return showTool(Tool(index));
-    if (tool==Tool::TextDiff && (action==LocateItem || action==LocateRight)) {
-        const int count=int(rowIndex.size());
-        const int step=action==LocateRight?1:-1;
-        const int current=ListView_GetNextItem(results,-1,LVNI_FOCUSED);
-        int next=current<0 && step<0?0:current;
-        for (int visited=0;visited<count;++visited) {
-            next=(next+step+count)%count;
-            if (!report->text->rows[rowIndex[next]].changed) continue;
-            ListView_SetItemState(results,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
-            ListView_SetItemState(results,next,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
-            ListView_EnsureVisible(results,next,FALSE);
-            SetFocus(results);
-            break;
-        }
-        return;
-    }
+    if (tool==Tool::TextDiff && (action==LocateItem || action==LocateRight || action==FilterReport))
+        return diffCommand(action,index);
     if (action==PickRoot || action==PickRight) {
         if (tool==Tool::TextDiff) {
             const bool left=action==PickRoot;
@@ -1096,8 +1101,7 @@ void Window::toolCommand(Command action,int index) {
             picker.lpstrInitialDir=isRemote(folder)?nullptr:folder.c_str();
             picker.Flags=OFN_NOCHANGEDIR|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_EXPLORER;
             if (!GetOpenFileNameW(&picker)) return;
-            reportFilter=0;
-            return beginReport(left?Path(file):report->root,left?report->right:Path(file));
+            return compareEdits(false,left?0:1,file);
         }
         const auto path=chooseFolder(hwnd,action==PickRight?tr(Text::ChooseRight):tr(Text::ChooseScan));
         if (path.empty()) return;
@@ -1106,8 +1110,8 @@ void Window::toolCommand(Command action,int index) {
     }
     if (action==ScanAgain) {
         if (tool==Tool::Tags) scheduleTags();
-        spaceHistory.clear();
-        return beginReport(report->root,report->right);
+        if (tool==Tool::TextDiff) return compareEdits(true);
+        return beginReport(report->root,report->right,tool==Tool::Space);
     }
     if (action==CancelScan) {
         if (!scanning) return;
@@ -1120,6 +1124,7 @@ void Window::toolCommand(Command action,int index) {
         return;
     }
     if (action==SpaceUp) {
+        if (!spaceLevels.empty()) return changeSpaceLevel(nullptr);
         if (spaceGroup>=0) {
             spaceGroup=-1;
             return displaySpace(true);
@@ -1142,7 +1147,7 @@ void Window::toolCommand(Command action,int index) {
     }
     if (action==FilterReport) {
         if (scanning && tool!=Tool::Space) return;
-        if (index==reportFilter && (tool!=Tool::Space || spaceGroup<0)) return;
+        if (index==reportFilter && (tool!=Tool::Space || (spaceGroup<0 && spaceLevels.empty()))) return;
         filterFrom+=(reportFilter-filterFrom)*filterMotion.value;
         reportFilter=index;
         play(filterMotion,350);
@@ -1152,6 +1157,7 @@ void Window::toolCommand(Command action,int index) {
         }
         return displayRows();
     }
+    if (action==SpaceDrill && ListView_GetSelectedCount(results)!=1) return;
     auto paths=toolSelection(action==LocateRight);
     if (paths.empty()) return;
     if (action==OpenTagged) {
@@ -1175,8 +1181,11 @@ void Window::toolCommand(Command action,int index) {
         if (!preview) command(Preview);
         return;
     }
-    if (action==SpaceDrill && !fileRanking() && report->rows[rowIndex[ListView_GetNextItem(results,-1,LVNI_SELECTED)]].directory())
+    if (action==SpaceDrill && !fileRanking() && report->rows[rowIndex[ListView_GetNextItem(results,-1,LVNI_SELECTED)]].directory()) {
+        auto& visit=spaceVisits.emplace_back(paths.front(),report,report->total,ListView_GetTopIndex(results));
+        for (const auto& level:spaceLevels) visit.groups.emplace_back(level.group,level.top);
         return changeSpaceRoot(paths.front());
+    }
     if (action==LocateItem || action==LocateRight || action==SpaceDrill) {
         const bool compare=tool==Tool::Compare && dual;
         const auto& path=paths.front();

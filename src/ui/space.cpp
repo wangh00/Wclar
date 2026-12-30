@@ -2,7 +2,6 @@
 #include "menu.h"
 #include <objidl.h>
 #include <gdiplus.h>
-#include <numeric>
 #include <cmath>
 
 namespace {
@@ -64,8 +63,9 @@ void usageBar(HDC dc,RECT rect,double part,COLORREF color) {
 
 void Window::updateSpace() {
     auto& job=*report;
-    const bool finished=job.ready || job.cancelled;
-    if (!finished) {
+    if (job.ordering) return;
+    const bool complete=job.ready || job.cancelled;
+    if (!complete) {
         for (auto peer:spaceWindows) {
             if (peer==this) break;
             if (peer->report==report) return;
@@ -76,6 +76,9 @@ void Window::updateSpace() {
         std::lock_guard guard(job.batchLock);
         std::swap(batch,job.pending);
     }
+    const auto seconds=(GetTickCount64()-scanStarted)/1000;
+    if (!complete && seconds==scanSeconds && batch.added.empty() && batch.changes.empty() && !batch.capacity &&
+        !batch.stats.all.count && !batch.skipped && batch.details.items.empty()) return;
     if (batch.capacity) {
         job.capacity=batch.capacity;
         job.free=batch.free;
@@ -104,27 +107,42 @@ void Window::updateSpace() {
             folderSizes.remember(row.path,{row.size,GetTickCount64(),job.hidden,row.state==SizeState::Partial});
         ++countedFolders;
     }
+    // The final batch is now merged. All windows read the same frozen rows until the index is ready.
+    const bool prepare=complete && !job.cancelled && job.rows.size()>=4096 && job.spaceOrder.empty();
+    if (prepare) {
+        job.ordering=true;
+        std::thread([snapshot=report] {
+            snapshot->orderSpace();
+            snapshot->ordering=false;
+            snapshot->notifySpace();
+        }).detach();
+    }
+    const bool finished=complete && !prepare;
     if (finished) {
         if (!job.cancelled && !job.issue.empty()) ++job.skipped;
-        if (!job.cancelled && job.issue.empty()) {
-            const auto now=GetTickCount64();
-            const auto keep=[&](const auto& snapshot) {
-                if (snapshot->rows.size()>8192) return;
-                std::erase_if(spaceHistory,[&](const auto& old){return old->root==snapshot->root;});
-                snapshot->measured=now;
-                spaceHistory.push_front(snapshot);
-            };
-            for (auto& child:job.children) keep(child);
-            job.children.clear();
-            keep(report);
+        const bool successful=!job.cancelled && job.issue.empty();
+        if (successful) GetLocalTime(&job.scannedAt);
+        if (successful && !job.superseded) {
+            const auto sameRoot=[&](const auto& old){return old->matchesSpace(job.root,job.hidden);};
+            std::erase_if(spaceHistory,sameRoot);
+            std::erase_if(spacePrefetch,sameRoot);
+            spaceHistory.push_front(report);
+            for (auto& child:job.children) {
+                const auto matches=[&](const auto& old){return old->matchesSpace(child->root,child->hidden);};
+                if (std::ranges::any_of(spaceHistory,matches)) continue;
+                std::erase_if(spacePrefetch,matches);
+                child->scannedAt=job.scannedAt;
+                spacePrefetch.push_front(std::move(child));
+            }
             size_t rows=0;
-            for (auto it=spaceHistory.begin();it!=spaceHistory.end();++it) {
+            for (auto it=spacePrefetch.begin();it!=spacePrefetch.end();++it) {
                 rows+=(*it)->rows.size();
-                if (rows<=8192 && it-spaceHistory.begin()<7) continue;
-                spaceHistory.erase(it,spaceHistory.end());
+                if (rows<=8192 && it-spacePrefetch.begin()<7) continue;
+                spacePrefetch.erase(it,spacePrefetch.end());
                 break;
             }
         }
+        if (!job.cancelled) job.children.clear();
     }
     for (auto peer:spaceWindows) {
         if (peer->report!=report) continue;
@@ -134,13 +152,14 @@ void Window::updateSpace() {
         }
         peer->countedFolders=countedFolders;
         peer->totalFolders=totalFolders;
+        peer->scanSeconds=seconds;
         if (finished) {
             peer->scanning=false;
             KillTimer(peer->hwnd,30);
         }
         const bool changed=!batch.changes.empty() || !batch.added.empty();
-        if (finished) peer->play(peer->spaceMotion,350);
         if (finished) {
+            peer->play(peer->spaceMotion,220);
             peer->displaySpace(false);
             peer->refreshReport();
             continue;
@@ -151,7 +170,7 @@ void Window::updateSpace() {
             const int oldCount=int(peer->rowIndex.size());
             if (!batch.added.empty()) peer->displaySpace(false);
             const bool updatePage=previous!=job.total || (oldCount<end && !batch.added.empty());
-            if (updatePage) {
+            if (oldCount && updatePage) {
                 ListView_RedrawItems(peer->results,first,std::min(end,int(peer->rowIndex.size()))-1);
             }
             if (!updatePage) {
@@ -180,7 +199,9 @@ void Window::updateSpace() {
 }
 
 void Window::separateSpaceResult() {
-    if (std::ranges::none_of(spaceWindows,[&](Window* peer){return peer!=this && peer->report==report;})) return;
+    const auto next=std::ranges::find_if(spaceWindows,[&](Window* peer){return peer!=this && peer->report==report;});
+    if (next==spaceWindows.end()) return;
+    if (scanning && report->spaceTarget==hwnd) report->spaceTarget=(*next)->hwnd;
     // Only copy the displayed rows when stopping or retrying in one of several views.
     auto copy=std::make_shared<Analysis>();
     copy->tool=Tool::Space;
@@ -194,7 +215,8 @@ void Window::separateSpaceResult() {
     copy->links=report->links;
     copy->capacity=report->capacity;
     copy->free=report->free;
-    copy->measured=report->measured;
+    copy->scannedAt=report->scannedAt;
+    copy->superseded=report->superseded;
     copy->ready=!scanning;
     if (!scanning) std::replace(spaceHistory.begin(),spaceHistory.end(),report,copy);
     report=std::move(copy);
@@ -232,8 +254,8 @@ void Window::applySpaceRetry(const Analysis& retry,const vector<size_t>& indices
     job.details.append(batch.details);
     job.stats.merge(batch.stats);
     job.total=job.stats.all.bytes;
-    std::erase_if(spaceHistory,[&](const auto& snapshot) {
-        if (snapshot==report) return false;
+    job.orderSpace();
+    std::erase_if(spacePrefetch,[&](const auto& snapshot) {
         if (PathIsPrefixW(snapshot->root.c_str(),job.root.c_str())) return true;
         const auto relative=snapshot->root.lexically_relative(job.root);
         return !relative.empty() && affected.contains(job.root / *relative.begin());
@@ -243,18 +265,20 @@ void Window::applySpaceRetry(const Analysis& retry,const vector<size_t>& indices
 }
 
 void Window::displaySpace(bool reset) {
+    stopSpaceSelection();
     const auto& job=*report;
     const auto& stats=job.stats;
+    spaceLevels.clear();
     if (reset) {
         ListView_SetItemCount(results,0);
         rowIndex.clear();
         spaceMarks.clear();
         spaceFiles.clear();
-        if (!scanning) play(spaceMotion,350);
-        layoutTool();
+        if (!scanning) play(spaceMotion,220);
         refreshReport();
     }
     if (reportFilter==0 && scanning) {
+        if (reset) layoutTool();
         while (rowIndex.size()<job.rows.size()) rowIndex.push_back(rowIndex.size());
         const bool empty=!ListView_GetItemCount(results);
         ListView_SetItemCountEx(results,int(rowIndex.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
@@ -288,43 +312,42 @@ void Window::displaySpace(bool reset) {
     }
     ListView_SetItemState(results,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
     if (fileRanking()) spaceFiles=std::move(ranking);
+    int restore=-1,top=0;
     if (reportFilter==0) {
-        rowIndex.resize(job.rows.size());
-        std::iota(rowIndex.begin(),rowIndex.end(),size_t{0});
-        std::sort(rowIndex.begin(),rowIndex.end(),[&](size_t a,size_t b) {
-            if (job.rows[a].size!=job.rows[b].size) return job.rows[a].size>job.rows[b].size;
-            return job.rows[a].path<job.rows[b].path;
-        });
-        // Group adjacent ranks once, keeping resize and animation independent of row count.
-        spaceMarks.clear();
-        const int count=int(rowIndex.size());
-        const int limit=IsRectEmpty(&spacePlot)?12:std::clamp(int(spacePlot.right-spacePlot.left)/px(41),7,12);
-        Bytes remaining=job.total;
-        for (int i=0;i<count && remaining;) {
-            const int first=i;
-            const int slots=limit+1-int(spaceMarks.size());
-            Bytes bytes=job.rows[rowIndex[i++]].size;
-            const bool grouped=first>int(spaceMarks.size()) || (remaining>job.total/2 && bytes<=remaining/slots/2);
-            const bool tail=slots==1 || (!grouped && bytes<job.total/55);
-            const auto target=tail?remaining:grouped?remaining/slots:bytes;
-            while (i<count && bytes<target) bytes+=job.rows[rowIndex[i++]].size;
-            if (bytes) spaceMarks.push_back({{},first,bytes,0,0,i-first});
-            remaining-=std::min(remaining,bytes);
+        if (job.spaceOrder.empty()) report->orderSpace();
+        rowIndex=job.spaceOrder;
+        if (!spaceVisits.empty() && spaceVisits.back().folder.parent_path()==job.root) {
+            const auto visit=std::move(spaceVisits.back());
+            spaceVisits.pop_back();
+            const auto found=std::ranges::find_if(rowIndex,[&](size_t index) {
+                return job.rows[index].path==visit.folder;
+            });
+            if (found!=rowIndex.end()) {
+                restore=int(found-rowIndex.begin());
+                top=visit.top;
+                if (visit.source.lock()==report && visit.total==job.total) {
+                    for (const auto& [group,groupTop]:visit.groups) {
+                        restore-=group.row;
+                        enterSpaceGroup(group,groupTop);
+                    }
+                }
+            }
         }
     }
     if (reportFilter>=2 && spaceGroup<0) {
         rowIndex.clear();
         const size_t end=reportFilter==2?reviewStart:stats.groups.size();
         for (size_t i=reportFilter==2?0:reviewStart;i<end;++i)
-            if (stats.groups[i].bytes) rowIndex.push_back(i);
+            if (stats.groups[i].count) rowIndex.push_back(i);
         std::stable_sort(rowIndex.begin(),rowIndex.end(),[&](size_t a,size_t b) {
             return stats.groups[a].bytes>stats.groups[b].bytes;
         });
     }
-    arrangeSpace();
+    if (reset) layoutTool();
+    if (!reset) arrangeSpace();
     const int count=int(fileRanking()?spaceFiles.size():rowIndex.size());
     ListView_SetItemCountEx(results,count,LVSICF_NOSCROLL);
-    if (focus>=0 || !selected.empty() || !picked.empty()) {
+    if (restore<0 && (focus>=0 || !selected.empty() || !picked.empty())) {
         for (int i=0;i<count;++i) {
             const bool chosen=fileRanking()?picked.contains(spaceFiles[i].get()):selected.contains(rowIndex[i]);
             const bool focused=fileRanking()?spaceFiles[i].get()==focusedFile:rowIndex[i]==focusedRow;
@@ -332,16 +355,246 @@ void Window::displaySpace(bool reset) {
             if (state) ListView_SetItemState(results,i,state,state);
         }
     }
+    if (restore>=0) selectSpaceRows(restore,1,top);
     if (reset && count) {
-        ListView_EnsureVisible(results,0,FALSE);
+        if (restore<0) ListView_EnsureVisible(results,0,FALSE);
         enterList(results);
     }
     InvalidateRect(results,nullptr,FALSE);
 }
 
+wstring Window::SpaceMark::groupName() const {
+    return wstring(tr(Text::Other))+L" \u00b7 "+to_wstring(count)+tr(Text::Items);
+}
+
+wstring Window::SpaceMark::summary(Bytes total) const {
+    return groupName()+L"   \u00b7   "+formatSize(bytes)+L"   \u00b7   "+percent(bytes,total);
+}
+
+namespace {
+constexpr int maxMapTiles=50;
+
+// Each cut rounds one side and gives the rest to its neighbour. Both spans
+// grow monotonically with the parent, including at single-pixel boundaries.
+RECT takeSpace(RECT& rest,bool across,Bytes part,Bytes total) {
+    RECT item=rest;
+    const auto span=across?rest.right-rest.left:rest.bottom-rest.top;
+    const auto length=LONG(std::round(span*(double(part)/total)));
+    if (across) item.right=rest.left+=length;
+    if (!across) item.bottom=rest.top+=length;
+    return item;
+}
+
+bool layoutSpaceTiles(vector<Window::SpaceMark>& marks,RECT plot,const int* widths,int minHeight,int gap) {
+    const int count=int(marks.size());
+    std::array<Bytes,maxMapTiles+1> sums{};
+    for (int i=0;i<count;++i) sums[i+1]=sums[i]+marks[i].bytes;
+    // A horizontal strip can show all three values on one line.
+    const auto score=[&](int i,RECT r) {
+        const int w=r.right-r.left,h=r.bottom-r.top;
+        if (w<widths[i] || h<minHeight) return -1.;
+        const bool size=(h>=2*minHeight && w>=3*minHeight) || w>=widths[i]+6*minHeight;
+        return (size?2.:1.)+double(std::min(w,h))/std::max(w,h);
+    };
+    using Boxes=std::array<RECT,maxMapTiles>;
+    Boxes best;
+    const auto partition=[&](auto& self,int begin,int end,RECT box,Boxes& boxes)->double {
+        if (end==begin+1) {
+            boxes[begin]=box;
+            return score(begin,box);
+        }
+        const auto total=sums[end]-sums[begin];
+        int mid=begin+1;
+        while (mid<end-1 && double(sums[mid]-sums[begin])+marks[mid].bytes*.5<total*.5) ++mid;
+        // Bound the depth even for geometrically decreasing sizes.
+        const int limit=(end-begin+2)/3;
+        mid=std::clamp(mid,begin+limit,end-limit);
+        double quality=-1;
+        Boxes trial;
+        for (bool across:{true,false}) {
+            auto rest=box;
+            const auto head=takeSpace(rest,across,sums[mid]-sums[begin],total);
+            if (head.right-head.left<widths[begin] || rest.right-rest.left<widths[mid] ||
+                head.bottom-head.top<minHeight || rest.bottom-rest.top<minHeight) continue;
+            const double right=self(self,mid,end,rest,trial);
+            if (right<0) continue;
+            const double left=self(self,begin,mid,head,trial);
+            if (left<0 || left+right<=quality) continue;
+            quality=left+right;
+            std::copy(trial.begin()+begin,trial.begin()+end,boxes.begin()+begin);
+        }
+        return quality;
+    };
+    double quality=partition(partition,0,count,plot,best);
+
+    // Equal-count bands also cover grids that no near-half split can pack.
+    for (bool across:{true,false}) {
+        const int span=across?plot.right-plot.left:plot.bottom-plot.top;
+        const int bands=std::min(count,span/(across?*std::min_element(widths,widths+count):minHeight));
+        for (int n=1;n<=bands;++n) {
+            Boxes trial;
+            auto rest=plot;
+            double value=0;
+            for (int j=0;j<n && value>=0;++j) {
+                const int start=j*count/n,end=(j+1)*count/n;
+                auto band=takeSpace(rest,across,sums[end]-sums[start],sums[count]-sums[start]);
+                for (int i=start;i<end;++i) {
+                    trial[i]=takeSpace(band,!across,marks[i].bytes,sums[end]-sums[i]);
+                    const double part=score(i,trial[i]);
+                    if (part<0) {
+                        value=-1;
+                        break;
+                    }
+                    value+=part;
+                }
+            }
+            if (value<=quality) continue;
+            quality=value;
+            std::copy_n(trial.begin(),count,best.begin());
+        }
+    }
+    if (quality<0) return false;
+    for (int i=0;i<count;++i) {
+        marks[i].rect=best[i];
+        InflateRect(&marks[i].rect,-gap,-gap);
+    }
+    return true;
+}
+}
+
+void Window::groupSpace() {
+    if (rowIndex.empty() || !spaceTotal()) return;
+    const int base=spaceLevels.empty()?0:spaceLevels.back().offset;
+    const auto& ends=report->spaceEnds;
+    const auto first=ends.begin()+base;
+    const auto before=base?ends[base-1]:0;
+    const auto total=spaceTotal();
+    const int count=int(std::lower_bound(first,first+rowIndex.size(),before+total)-first)+1;
+    const auto sum=[&](int end) {return end?first[end-1]-before:Bytes(0);};
+    const auto item=[&](int row,int end) {
+        return SpaceMark{{},row,sum(end)-sum(row),0,0,end-row};
+    };
+    if (IsRectEmpty(&spacePlot)) {
+        const int slots=std::min(count,maxMapTiles);
+        for (int i=0;i<slots-1;++i) spaceMarks.push_back(item(i,i+1));
+        spaceMarks.push_back(item(slots-1,count));
+        return;
+    }
+
+    const int gap=px(3);
+    const int budget=(spacePlot.bottom-spacePlot.top)/3;
+    const int rowHeight=px(36)+2*gap,cardHeight=px(68)+2*gap;
+    const int limit=std::min(count,maxMapTiles);
+    const auto dc=GetDC(hwnd);
+    const auto previous=SelectObject(dc,captionFont);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc,&metrics);
+    const int minHeight=std::max(px(22),int(metrics.tmHeight)+px(2))+2*gap;
+    const auto measured=[&](const wstring& name) {
+        SIZE size{};
+        GetTextExtentPoint32W(dc,name.c_str(),int(name.size()),&size);
+        return int(size.cx);
+    };
+    std::array<int,maxMapTiles> widths{};
+    for (int i=0;i<limit;++i) {
+        const auto name=report->rows[rowIndex[i]].path.filename();
+        widths[i]=std::clamp(measured(name.native())+px(16)+2*gap,px(56),px(88));
+    }
+    vector<SpaceMark> tiles;
+    tiles.reserve(maxMapTiles);
+    const auto layout=[&](int singles,int external,bool card) {
+        const int reserved=external*rowHeight+(card?cardHeight:0);
+        if (reserved>budget) return false;
+        auto plot=spacePlot;
+        plot.bottom-=reserved;
+        const bool inlineGroup=!card && singles+external<count;
+        const auto mapBytes=inlineGroup?total:sum(singles);
+        const double area=double(plot.right-plot.left)*(plot.bottom-plot.top);
+        const auto fitsArea=[&](Bytes bytes,int width) {
+            return area*bytes/mapBytes>=double(width-1)*(minHeight-1);
+        };
+        for (int i=singles-1;i>=0;--i) {
+            if (!fitsArea(sum(i+1)-sum(i),widths[i])) return false;
+        }
+        tiles.clear();
+        for (int i=0;i<singles;++i) tiles.push_back(item(i,i+1));
+        auto required=widths;
+        if (inlineGroup) {
+            const auto group=item(singles,count);
+            const int width=measured(group.groupName())+2*(px(13)+gap);
+            if (!fitsArea(group.bytes,width)) return false;
+            required[singles]=width;
+            tiles.push_back(group);
+        }
+        if (!layoutSpaceTiles(tiles,plot,required.data(),minHeight,gap)) return false;
+        spaceMarks=tiles;
+        for (int i=0;i<external+int(card);++i) {
+            const bool grouped=i==external;
+            const int start=singles+i;
+            const int next=grouped?count:start+1;
+            auto mark=item(start,next);
+            mark.external=true;
+            const auto bottom=plot.bottom+(grouped?cardHeight:rowHeight);
+            mark.rect={plot.left+gap,plot.bottom+gap,plot.right-gap,bottom-gap};
+            spaceMarks.push_back(mark);
+            plot.bottom=bottom;
+        }
+        return true;
+    };
+
+    // First try to name every item. External rows never consume map area twice.
+    for (int n=limit;n>=1 && count-n<=budget/rowHeight;--n) {
+        if (layout(n,count-n,false)) break;
+    }
+    for (int n=std::min(count-2,maxMapTiles);n>=1 && spaceMarks.empty();--n) {
+        const auto tail=total-sum(n);
+        const auto last=sum(n)-sum(n-1);
+        if (n<maxMapTiles && tail<=sum(n) && layout(n,0,false)) break;
+        if (layout(n,0,true)) break;
+        if (n>1 && last>tail && layout(n-1,1,true)) break;
+    }
+    SelectObject(dc,previous);
+    ReleaseDC(hwnd,dc);
+}
+
+void Window::enterSpaceGroup(const SpaceMark& group,int top) {
+    const int offset=(spaceLevels.empty()?0:spaceLevels.back().offset)+group.row;
+    spaceLevels.push_back({offset,group,top});
+    const auto start=report->spaceOrder.begin()+offset;
+    rowIndex.assign(start,start+group.count);
+}
+
+void Window::changeSpaceLevel(const SpaceMark* group) {
+    stopSpaceSelection();
+    const int top=ListView_GetTopIndex(results);
+    const bool entering=group!=nullptr;
+    ListView_SetItemCount(results,0);
+    int first=0,parentTop=0,count=0;
+    if (group) enterSpaceGroup(*group,top);
+    if (!entering) {
+        first=spaceLevels.back().group.row;
+        count=spaceLevels.back().group.count;
+        parentTop=spaceLevels.back().top;
+        const auto start=report->spaceOrder.begin()+spaceLevels.back().offset-first;
+        spaceLevels.pop_back();
+        const auto length=spaceLevels.empty()?report->spaceOrder.size():spaceLevels.back().group.count;
+        rowIndex.assign(start,start+length);
+    }
+    spaceOrigin={};
+    spaceReturn.clear();
+    arrangeSpace();
+    ListView_SetItemCount(results,int(rowIndex.size()));
+    if (entering) ListView_EnsureVisible(results,0,FALSE);
+    if (!entering) selectSpaceRows(first,count,parentTop);
+    play(spaceMotion,260);
+    refreshReport();
+}
+
 COLORREF Window::spaceColor(int row) const {
     if (!reportFilter && !spaceMarks.empty()) {
         const auto it=std::ranges::find_if(spaceMarks,[&](const auto& mark){return row<mark.row+mark.count;});
+        if (it==spaceMarks.end()) return muted;
+        if (it->count>1) return RGB(96,157,162);
         row=int(it-spaceMarks.begin());
     }
     if (!fileRanking() && reportFilter==2) return typeColors[rowIndex[row]];
@@ -351,13 +604,15 @@ COLORREF Window::spaceColor(int row) const {
         RGB(229,178,56),RGB(72,181,137),RGB(168,128,205),RGB(97,152,183)
     };
     if (reportFilter==3 && !fileRanking()) return colors[(rowIndex[row]-reviewStart+3)%std::size(colors)];
+    if (!reportFilter) return colors[row%std::size(colors)];
     return size_t(row)<std::size(colors)?colors[row]:muted;
 }
 
 void Window::arrangeSpace() {
-    if (reportFilter || scanning) spaceMarks.clear();
+    spaceMarks.clear();
     spaceHot=spacePressed=-1;
-    if (scanning || !report || !report->total) return;
+    spaceHotCount=1;
+    if (scanning || !report || (!report->total && !fileRanking())) return;
     const int w=spacePlot.right-spacePlot.left,h=spacePlot.bottom-spacePlot.top;
     const int left=spacePlot.left,top=spacePlot.top;
     if (fileRanking() || reportFilter==3) {
@@ -381,82 +636,119 @@ void Window::arrangeSpace() {
         }
         return;
     }
-    if (IsRectEmpty(&spacePlot) || spaceMarks.empty()) return;
-    // Bisect the size-sorted range near half its mass along the longer axis.
-    const auto partition=[&](auto& self,int first,int end,RECT rect,Bytes total)->void {
-        if (end==first+1) {
-            spaceMarks[first].rect=rect;
-            return;
-        }
-        int mid=first+1;
-        Bytes bytes=spaceMarks[first].bytes;
-        while (mid<end-1 && double(bytes)+spaceMarks[mid].bytes*.5<total*.5)
-            bytes+=spaceMarks[mid++].bytes;
-        auto a=rect,b=rect;
-        const double fraction=double(bytes)/total;
-        if (rect.right-rect.left>=rect.bottom-rect.top)
-            a.right=b.left=rect.left+LONG(std::round((rect.right-rect.left)*fraction));
-        if (rect.right-rect.left<rect.bottom-rect.top)
-            a.bottom=b.top=rect.top+LONG(std::round((rect.bottom-rect.top)*fraction));
-        self(self,first,mid,a,bytes);
-        self(self,mid,end,b,total-bytes);
-    };
-    const auto total=std::accumulate(spaceMarks.begin(),spaceMarks.end(),Bytes{},
-        [](Bytes sum,const auto& mark){return sum+mark.bytes;});
-    partition(partition,0,int(spaceMarks.size()),spacePlot,total);
+    groupSpace();
     if (!spaceReturn.empty()) {
         for (const auto& mark:spaceMarks)
             if (mark.count==1 && report->rows[rowIndex[mark.row]].path==spaceReturn) spaceOrigin=mark.rect;
     }
 }
 
-int Window::spaceAt(POINT pt) const {
-    if (!PtInRect(&spacePlot,pt) || spaceMotion.value<.8f) return -1;
+RECT Window::spaceTileRect(RECT rect) const {
+    if (spaceMotion.value>=1 || IsRectEmpty(&spaceOrigin) || motionLevel!=2) return rect;
+    const auto axis=[&](int v,int origin,int length,int start,int span) {
+        const double local=spaceReturn.empty()?start+(v-origin)*double(span)/length:
+                                               origin+(v-start)*double(length)/span;
+        return LONG(std::round(v+(local-v)*(1-spaceMotion.value)));
+    };
+    for (auto edge:{&rect.left,&rect.right})
+        *edge=axis(*edge,spacePlot.left,spacePlot.right-spacePlot.left,spaceOrigin.left,spaceOrigin.right-spaceOrigin.left);
+    for (auto edge:{&rect.top,&rect.bottom})
+        *edge=axis(*edge,spacePlot.top,spacePlot.bottom-spacePlot.top,spaceOrigin.top,spaceOrigin.bottom-spaceOrigin.top);
+    return rect;
+}
+
+const Window::SpaceMark* Window::spaceAt(POINT pt) const {
+    if (!PtInRect(&spacePlot,pt)) return nullptr;
     if (reportFilter==2 && !fileRanking() && !spaceMarks.empty()) {
         const auto r=spaceMarks.front().rect;
         const int radius=(r.right-r.left)/2;
         const double x=pt.x-r.left-radius,y=pt.y-r.top-radius;
         const auto distance=std::hypot(x,y);
-        if (distance<radius*.68 || distance>radius+px(7)) return -1;
+        if (distance<radius*.68 || distance>radius+px(7)) return nullptr;
         const double angle=std::fmod(std::atan2(x,-y)*57.2957795+360.,360.);
-        for (const auto& mark:spaceMarks)
-            if (angle<mark.start+mark.sweep) return mark.row;
-        return -1;
+        for (const auto& mark:spaceMarks) {
+            const float pad=std::min(1.8f,mark.sweep*.15f);
+            const float end=std::min(mark.start+mark.sweep,360*spaceMotion.value);
+            if (angle>=mark.start+pad/2 && angle<end-pad/2) return &mark;
+        }
+        return nullptr;
     }
-    for (const auto& mark:spaceMarks)
-        if (PtInRect(&mark.rect,pt)) return mark.row;
-    return -1;
+    for (const auto& mark:spaceMarks) {
+        const auto r=reportFilter?mark.rect:spaceTileRect(mark.rect);
+        if (!PtInRect(&r,pt)) continue;
+        if (reportFilter) return &mark;
+        const double radius=std::min({px(29),int(r.right-r.left),int(r.bottom-r.top)})*.5;
+        const double dx=std::max(0.,radius-.5-std::min(pt.x-r.left,r.right-1-pt.x));
+        const double dy=std::max(0.,radius-.5-std::min(pt.y-r.top,r.bottom-1-pt.y));
+        if (dx*dx+dy*dy<=radius*radius) return &mark;
+    }
+    return nullptr;
 }
 
-void Window::trackSpace(int row) {
-    if (spaceHot==row || IsRectEmpty(&spacePlot)) return;
-    for (int i:{spaceHot,row})
-        if (i>=0) ListView_RedrawItems(results,i,i);
+void Window::trackSpace(int row,int count) {
+    if ((spaceHot==row && spaceHotCount==count) || IsRectEmpty(&spacePlot)) return;
+    if (spaceHot>=0) ListView_RedrawItems(results,spaceHot,spaceHot+spaceHotCount-1);
     spaceHot=row;
+    spaceHotCount=count;
+    if (row>=0) ListView_RedrawItems(results,row,row+count-1);
     play(spaceHover,150);
     InvalidateRect(hwnd,&spacePlot,FALSE);
     const RECT footer{content.left,content.bottom,content.right,content.bottom+px(32)};
     InvalidateRect(hwnd,&footer,FALSE);
 }
 
-void Window::selectSpace(int row) {
-    for (const auto& mark:spaceMarks) {
-        if (mark.row!=row || mark.count==1) continue;
-        toolCommand(SpaceView,1);
-        ListView_EnsureVisible(results,row,FALSE);
-        SetFocus(results);
-        return;
-    }
+void Window::stopSpaceSelection() {
+    if (spaceNext<spaceEnd) KillTimer(hwnd,32);
+    spaceNext=spaceEnd=0;
+}
+
+void Window::continueSpaceSelection() {
+    selectingSpace=true;
+    const int end=std::min(spaceEnd,spaceNext+192);
+    for (;spaceNext<end;++spaceNext)
+        ListView_SetItemState(results,spaceNext,LVIS_SELECTED,LVIS_SELECTED);
+    selectingSpace=false;
+    if (spaceNext==spaceEnd) KillTimer(hwnd,32);
+}
+
+void Window::selectSpace(const SpaceMark& mark) {
+    const int row=mark.row;
     const DWORD now=GetMessageTime();
     const bool drill=spacePressed==row && now-spaceClick<=GetDoubleClickTime();
+    if (drill && mark.count>1) return changeSpaceLevel(&mark);
     spacePressed=row;
     spaceClick=now;
     SetFocus(results);
-    ListView_SetItemState(results,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
+    selectSpaceRows(row,mark.count);
+    if (drill) toolCommand(SpaceDrill,0);
+}
+
+void Window::selectSpaceRows(int row,int length,int top) {
+    stopSpaceSelection();
+    const int count=ListView_GetItemCount(results);
+    const int end=row+length;
+    const bool invert=count-length<std::min(length,192);
+    ListView_SetItemState(results,-1,invert?LVIS_SELECTED:0,LVIS_SELECTED|LVIS_FOCUSED);
+    if (invert) {
+        for (int i=0;i<row;++i) ListView_SetItemState(results,i,0,LVIS_SELECTED);
+        for (int i=end;i<count;++i) ListView_SetItemState(results,i,0,LVIS_SELECTED);
+    }
     ListView_SetItemState(results,row,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     ListView_SetSelectionMark(results,row);
+    if (!invert && length>1) {
+        spaceNext=row+1;
+        spaceEnd=end;
+        continueSpaceSelection();
+        if (spaceNext<spaceEnd) SetTimer(hwnd,32,10,nullptr);
+    }
+    if (top>=0) {
+        RECT box{};
+        ListView_GetItemRect(results,row,&box,LVIR_BOUNDS);
+        ListView_Scroll(results,0,(top-ListView_GetTopIndex(results))*(box.bottom-box.top));
+    }
+    if (top<0 && length>1 && length<=ListView_GetCountPerPage(results))
+        ListView_EnsureVisible(results,end-1,FALSE);
     ListView_EnsureVisible(results,row,FALSE);
-    if (drill) toolCommand(SpaceDrill,0);
 }
 
 void Window::changeSpaceRoot(Path path) {
@@ -467,8 +759,10 @@ void Window::changeSpaceRoot(Path path) {
         for (const auto& mark:spaceMarks)
             if (mark.count==1 && report->rows[rowIndex[mark.row]].path==path) spaceOrigin=mark.rect;
     }
+    const bool resetColumns=spaceGroup>=0;
     spaceGroup=-1;
     beginReport(std::move(path));
+    if (resetColumns) layoutTool();
 }
 
 void Window::paintSpacePlot(HDC dc) {
@@ -541,7 +835,8 @@ void Window::paintSpacePlot(HDC dc) {
             if (fileRanking()) {
                 label(dc,{left,r.top,left+px(26),mid+px(9)},to_wstring(m.row+1),strong,muted);
                 label(dc,{left+px(28),r.top,right-px(87),mid+px(9)},spaceFiles[m.row]->path.filename().native(),font,ink);
-                usageBar(dc,{left+px(28),mid+px(7),right,mid+px(14)},double(m.bytes)/spaceMarks.front().bytes*progress,color);
+                const auto part=m.bytes?double(m.bytes)/spaceMarks.front().bytes:0.;
+                usageBar(dc,{left+px(28),mid+px(7),right,mid+px(14)},part*progress,color);
             }
             if (!fileRanking()) {
                 const auto id=rowIndex[m.row];
@@ -563,59 +858,101 @@ void Window::paintSpacePlot(HDC dc) {
     const int saved=SaveDC(dc);
     IntersectClipRect(dc,spacePlot.left,spacePlot.top,spacePlot.right,spacePlot.bottom);
     const bool zoom=progress<1 && !IsRectEmpty(&spaceOrigin) && motionLevel==2;
-    const auto axis=[&](int v,int origin,int length,int start,int span) {
-        if (!zoom) return v;
-        const double local=spaceReturn.empty()?start+(v-origin)*double(span)/length:
-                                               origin+(v-start)*double(length)/span;
-        return int(std::round(v+(local-v)*(1-progress)));
+    const auto tile=[&](RECT r,const SpaceMark& mark,bool hot,float shown) {
+        const auto base=spaceColor(mark.row);
+        const float strength=shown*(hot?1.f:spaceHot!=-1?.52f:.85f);
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        const int d=std::min({px(29),int(r.right-r.left),int(r.bottom-r.top)});
+        GraphicsPath shape;
+        shape.AddArc(r.left,r.top,d,d,180,90);
+        shape.AddArc(r.right-d,r.top,d,d,270,90);
+        shape.AddArc(r.right-d,r.bottom-d,d,d,0,90);
+        shape.AddArc(r.left,r.bottom-d,d,d,90,90);
+        shape.CloseFigure();
+        Color a,b;
+        a.SetFromCOLORREF(mixColor(white,base,strength*(night?.22f:.40f)));
+        b.SetFromCOLORREF(mixColor(white,base,strength*(night?.55f:.82f)));
+        LinearGradientBrush gradient(Point(r.left,r.top),Point(r.right,r.bottom),a,b);
+        g.FillPath(&gradient,&shape);
+        Pen rim(Color(hot?0xc0ffffff:0x55ffffff),float(px(1)));
+        g.DrawPath(&rim,&shape);
     };
     for (int index=0;index<int(spaceMarks.size());++index) {
         const auto& m=spaceMarks[index];
-        RECT r=m.rect;
-        for (auto edge:{&r.left,&r.right})
-            *edge=axis(*edge,spacePlot.left,w,spaceOrigin.left,spaceOrigin.right-spaceOrigin.left);
-        for (auto edge:{&r.top,&r.bottom})
-            *edge=axis(*edge,spacePlot.top,h,spaceOrigin.top,spaceOrigin.bottom-spaceOrigin.top);
+        const auto r=spaceTileRect(m.rect);
         if (!IntersectRect(&dirty,&r,&spacePlot)) continue;
         const bool hot=pick>=m.row && pick<m.row+m.count;
-        const float shown=zoom?1.f:std::clamp(progress*1.3f-index*.024f,0.f,1.f);
-        const int inset=px(3)+int((1-shown)*px(9));
-        InflateRect(&r,-inset,-inset);
-        if (hot) OffsetRect(&r,0,-int(px(3)*(spaceHot>=0?spaceHover.value:1.f)));
+        const float delay=.28f*index/spaceMarks.size();
+        const float shown=zoom?1.f:.55f+.45f*std::clamp(progress*1.3f-delay,0.f,1.f);
         const int width=r.right-r.left,height=r.bottom-r.top;
         if (width<2 || height<2) continue;
-        const auto base=spaceColor(m.row);
-        const float strength=shown*(hot?1.f:spaceHot!=-1?.52f:.85f);
-        {
-            Graphics g(dc);
-            g.SetSmoothingMode(SmoothingModeAntiAlias);
-            const int d=std::min({px(29),width,height});
-            GraphicsPath shape;
-            shape.AddArc(r.left,r.top,d,d,180,90);
-            shape.AddArc(r.right-d,r.top,d,d,270,90);
-            shape.AddArc(r.right-d,r.bottom-d,d,d,0,90);
-            shape.AddArc(r.left,r.bottom-d,d,d,90,90);
-            shape.CloseFigure();
-            Color a,b;
-            a.SetFromCOLORREF(mixColor(white,base,strength*(night?.22f:.40f)));
-            b.SetFromCOLORREF(mixColor(white,base,strength*(night?.55f:.82f)));
-            LinearGradientBrush gradient(Point(r.left,r.top),Point(r.right,r.bottom),a,b);
-            g.FillPath(&gradient,&shape);
-            Pen rim(Color(hot?0xc0ffffff:0x55ffffff),float(px(1)));
-            g.DrawPath(&rim,&shape);
-        }
-        if (width<px(44) || height<px(22) || shown<.25f) continue;
-        const bool tail=m.count>1 && m.row==index && index+1==int(spaceMarks.size());
-        const auto name=m.count==1?job.rows[rowIndex[m.row]].path.filename().wstring():
-            tail?wstring(tr(Text::Other)):L"#"+to_wstring(m.row+1)+L" \u2013 "+to_wstring(m.row+m.count);
-        const int pad=std::min(px(13),width/10);
-        const bool large=width>=px(109) && height>=px(80);
-        const bool two=height>=px(50);
+        tile(r,m,hot,shown*(m.external && m.count==1?.28f:1.f));
+        if (height<px(18)) continue;
         const auto text=mixColor(white,ink,shown);
-        label(dc,{r.left+pad,r.top,r.right-pad,two?r.top+std::min(px(42),height/2):r.bottom},name,
-              large?strong:captionFont,text);
-        if (two && width>=px(76)) label(dc,{r.left+pad,r.bottom-std::min(px(48),height/2),r.right-pad,r.bottom},
-                       formatSize(m.bytes),large?titleFont:captionFont,text);
+        const auto& row=job.rows[rowIndex[m.row]];
+        const auto name=m.count==1?row.path.filename().wstring():m.groupName();
+        const auto size=formatSize(m.bytes);
+        const auto ratio=percent(m.bytes,spaceTotal());
+        const auto measure=[&](const wstring& value,HFONT face) {
+            SelectObject(dc,face);
+            SIZE extent{};
+            GetTextExtentPoint32W(dc,value.c_str(),int(value.size()),&extent);
+            return int(extent.cx);
+        };
+        const int pad=std::min(px(13),width/10);
+        const auto left=r.left+pad,right=r.right-pad;
+        if (m.external && m.count>1) {
+            const auto mid=(r.top+r.bottom)/2;
+            label(dc,{left,r.top+px(5),right-px(76),mid},name,strong,text);
+            label(dc,{right-px(76),r.top+px(5),right,mid},ratio,strong,text,DT_RIGHT);
+            label(dc,{left,mid,right-px(188),r.bottom-px(5)},size,titleFont,text);
+            label(dc,{right-px(188),mid,right-px(18),r.bottom-px(5)},tr(Text::SpaceExpand),font,text,DT_RIGHT);
+            label(dc,{right-px(16),mid,right,r.bottom-px(5)},L"\uE76C",symbolSmall,text,DT_RIGHT);
+            continue;
+        }
+        const auto drawName=[&](RECT box,HFONT face) {
+            const int available=box.right-box.left;
+            if (m.count==1 && !row.directory() && measure(name,face)>available) {
+                const auto ext=row.path.extension().wstring();
+                if (!ext.empty()) {
+                    const auto suffix=L"\u2026"+ext;
+                    const int room=available-measure(suffix,face);
+                    if (room>=px(26)) {
+                        int length=0;
+                        SIZE extent{};
+                        GetTextExtentExPointW(dc,name.c_str(),int(name.size()),room,&length,nullptr,&extent);
+                        if (length && IS_HIGH_SURROGATE(name[length-1])) --length;
+                        label(dc,box,name.substr(0,length)+suffix,face,text);
+                        return;
+                    }
+                }
+            }
+            label(dc,box,name,face,text);
+        };
+        const bool large=width>=px(94) && height>=px(92);
+        const bool stacked=height>=px(50) && measure(size,captionFont)<=right-left;
+        if (!stacked) {
+            const auto start=left+(m.external?px(20):0);
+            if (m.external) label(dc,{r.left,r.top,start,r.bottom},L"\u25cf",font,spaceColor(m.row),DT_CENTER);
+            const auto sizeLeft=right-measure(ratio,captionFont)-px(16)-measure(size,captionFont);
+            const int nameWidth=measure(name,captionFont);
+            const int required=m.count==1?std::min(nameWidth,px(88)):nameWidth;
+            if (sizeLeft-start>=required+px(12)) {
+                drawName({start,r.top,sizeLeft-px(12),r.bottom},captionFont);
+                label(dc,{sizeLeft,r.top,right,r.bottom},size,captionFont,text);
+                label(dc,{sizeLeft,r.top,right,r.bottom},ratio,captionFont,text,DT_RIGHT);
+                continue;
+            }
+            drawName({start,r.top,right,r.bottom},captionFont);
+            continue;
+        }
+        const bool bold=large && (measure(name,strong)<=right-left || measure(name,captionFont)>right-left);
+        drawName({left,r.top,right,r.top+std::min(px(40),height/2)},bold?strong:captionFont);
+        const auto sizeTop=r.bottom-std::min(px(42),height/2);
+        if (large) label(dc,{left,sizeTop-px(14),right,sizeTop+px(6)},ratio,captionFont,text);
+        const bool bigSize=large && measure(size,titleFont)<=right-left;
+        label(dc,{left,sizeTop,right,r.bottom},size,bigSize?titleFont:captionFont,text);
     }
     RestoreDC(dc,saved);
 }
@@ -658,8 +995,11 @@ void Window::drawSpace(HDC dc) {
         }
         hits.push_back({spacePathBox,SpaceCrumb,active,0,true});
     }
-    const auto shown=spaceFrom+Bytes((job.total-spaceFrom)*double(spaceNumber.value));
-    label(dc,{left+px(3),px(104),left+width/2,px(126)},tr(scanning?Text::Scanning:Text::SpaceLogical),captionFont,muted);
+    const auto shown=spaceLevels.empty()?spaceFrom+Bytes((job.total-spaceFrom)*double(spaceNumber.value)):spaceTotal();
+    const auto scope=spaceLevels.empty()?Text::SpaceLogical:Text::SpaceGroupSize;
+    const bool partial=job.cancelled || job.skipped>job.links;
+    const auto heading=scanning?Text::Scanning:partial?Text::SpacePartial:scope;
+    label(dc,{left+px(3),px(104),left+width/2,px(126)},tr(heading),captionFont,muted);
     label(dc,{left+px(2),px(121),left+width/2,px(160)},formatSize(shown),spaceFont,ink);
     if (job.capacity) {
         const auto used=job.capacity-std::min(job.free,job.capacity);
@@ -689,7 +1029,7 @@ void Window::drawSpace(HDC dc) {
         int start=left;
         double offset=0;
         for (const auto& m:spaceMarks) {
-            offset+=double(m.bytes)/job.total;
+            offset+=double(m.bytes)/spaceTotal();
             const int end=left+int(std::round(width*offset*spaceMotion.value));
             if (end-start>px(2)) fill(dc,{start,px(160),end-px(2),px(165)},spaceColor(m.row));
             start=end;
@@ -717,13 +1057,15 @@ void Window::drawSpace(HDC dc) {
     const int top=px(218), bottom=px(252);
     if (overview || spaceGroup>=0) {
         button(dc,{left,top,left+px(106),bottom},SpaceUp,active,0,L"\uE74A",tr(overview?Text::Up:Text::SpaceBack),
-               false,!overview || job.root.has_relative_path());
+               false,!overview || !spaceLevels.empty() || job.root.has_relative_path());
     }
     if (overview) button(dc,{left+px(114),top,left+px(234),bottom},SpaceDrill,active,0,L"\uE8B7",tr(Text::Enter),false,canEnter);
+    if (!spaceLevels.empty()) {
+        const auto& group=spaceLevels.back().group;
+        label(dc,{left+px(246),top,right-px(110),bottom},group.groupName(),strong,ink);
+    }
     if (spaceGroup>=0) {
         label(dc,{left+px(118),top,right-px(104),bottom},tr(groups[spaceGroup]),strong,ink);
-        if (width>px(650) && job.stats.groups[spaceGroup].count>SpaceStats::groupLimit)
-            label(dc,{left+px(295),top,right-px(106),bottom},tr(Text::SpaceGroupTop),captionFont,muted,DT_RIGHT);
     }
     if (reportFilter==1) {
         const int step=std::min(px(90),(width-px(102))/5);
@@ -731,8 +1073,6 @@ void Window::drawSpace(HDC dc) {
             const int start=left+i*step;
             button(dc,{start,top,start+step-px(3),bottom},SpaceThreshold,active,i,L"",i?filters[i]:tr(Text::All),threshold==i);
         }
-        if (width>px(748) && spaceFiles.size()==SpaceStats::topLimit)
-            label(dc,{left+step*5,top,right-px(106),bottom},tr(Text::SpaceTop),captionFont,muted,DT_RIGHT);
     }
     if (groupList) {
         label(dc,{left,top,right-px(118),bottom},tr(reportFilter==2?Text::SpaceTypeTip:Text::SpaceReviewTip),captionFont,muted);
@@ -740,16 +1080,23 @@ void Window::drawSpace(HDC dc) {
     }
     if (!groupList) button(dc,{right-px(98),top,right,bottom},LocateItem,active,0,L"\uE773",tr(Text::Locate),false,selected==1);
 
-    wstring status=tr(scanning?Text::Scanning:job.cancelled?Text::StoppedTotal:Text::SpaceLogical)+formatSize(job.total);
+    wstring status=tr(scanning?Text::Scanning:job.cancelled?Text::StoppedTotal:Text::SpaceLogical)+formatSize(spaceTotal());
     if (scanning) {
         status+=L"    "+to_wstring(countedFolders)+L" / "+to_wstring(totalFolders)+tr(Text::FoldersDone);
-        status+=L"    "+to_wstring((GetTickCount64()-scanStarted)/1000)+tr(Text::Seconds);
+        status+=L"    "+to_wstring(scanSeconds)+tr(Text::Seconds);
     }
-    if (!scanning && !job.cancelled) status=to_wstring(job.stats.all.count)+tr(Text::FileCount);
-    if (cachedSpace) status+=wstring(L"    ")+tr(Text::SpaceRecent);
-    if (!scanning && !cachedSpace && !job.hidden) status+=wstring(L"    ")+tr(Text::SpaceHidden);
+    if (!scanning && !job.cancelled) {
+        const auto files=spaceGroup>=0?job.stats.groups[spaceGroup].count:job.stats.all.count;
+        status=to_wstring(files)+tr(Text::FileCount);
+        if (!spaceLevels.empty()) status=to_wstring(rowIndex.size())+tr(Text::Items)+L"   \u00b7   "+formatSize(spaceTotal());
+    }
+    if (!scanning && !job.hidden) status+=wstring(L"    ")+tr(Text::SpaceHidden);
     if (!scanning && !job.cancelled && !job.issue.empty()) status=job.issue;
-    if (spaceHot>=0 && spaceHot<ListView_GetItemCount(results)) {
+    if (spaceHotCount>1) {
+        const auto& mark=*std::ranges::find(spaceMarks,spaceHot,&SpaceMark::row);
+        status=mark.summary(spaceTotal());
+    }
+    if (spaceHotCount==1 && spaceHot>=0 && spaceHot<ListView_GetItemCount(results)) {
         NMLVDISPINFOW info{};
         info.hdr.code=LVN_GETDISPINFOW;
         wchar_t text[512];
@@ -764,13 +1111,6 @@ void Window::drawSpace(HDC dc) {
             status+=text;
         }
     }
-    if (spaceHot>=0 && PtInRect(&spacePlot,pointer)) {
-        for (const auto& mark:spaceMarks) {
-            if (mark.count==1 || mark.row!=spaceHot) continue;
-            status=to_wstring(mark.count)+tr(Text::Items)+L"   \u00b7   "+formatSize(mark.bytes)
-                +L"   \u00b7   "+percent(mark.bytes,job.total);
-        }
-    }
     const int footer=content.bottom;
     fill(dc,{content.left,footer,content.right,footer+1},line);
     int end=right;
@@ -778,6 +1118,27 @@ void Window::drawSpace(HDC dc) {
         end-=px(156);
         button(dc,{end,footer+px(2),right,footer+px(30)},SpaceSkipped,active,0,L"",
                wstring(tr(Text::Skipped))+L" "+to_wstring(job.skipped)+tr(job.skipped==1?Text::Item:Text::Items)+L"  ›");
+        end-=px(12);
+    }
+    if (reportFilter==1 && spaceFiles.size()==SpaceStats::topLimit)
+        status=wstring(tr(Text::SpaceTop))+L"    "+status;
+    if (spaceGroup>=0 && job.stats.groups[spaceGroup].count>SpaceStats::groupLimit)
+        status=wstring(tr(Text::SpaceGroupTop))+L"    "+status;
+    if (!scanning && !job.cancelled && job.issue.empty()) {
+        const auto& time=job.scannedAt;
+        SYSTEMTIME today;
+        GetLocalTime(&today);
+        wchar_t date[16]{},clock[16];
+        if (time.wYear!=today.wYear || time.wMonth!=today.wMonth || time.wDay!=today.wDay)
+            swprintf_s(date,L"%04d/%02d/%02d ",time.wYear,time.wMonth,time.wDay);
+        swprintf_s(clock,L"%02d:%02d:%02d",time.wHour,time.wMinute,time.wSecond);
+        wstring scan=wstring(tr(Text::SpaceLastScan))+L" "+date+clock;
+        if (end-left>=px(460)) scan+=wstring(L"  \u00b7  F5 ")+tr(Text::Refresh);
+        SelectObject(dc,captionFont);
+        SIZE extent;
+        GetTextExtentPoint32W(dc,scan.c_str(),int(scan.size()),&extent);
+        label(dc,{end-extent.cx,footer,end,footer+px(32)},scan,captionFont,muted,DT_RIGHT);
+        end-=extent.cx+px(16);
     }
     label(dc,{left,footer,end,footer+px(32)},status,captionFont,muted);
 }
@@ -806,11 +1167,13 @@ LRESULT Window::spaceNotify(NMHDR* header) {
             if (!ListView_GetSubItemRect(results,i,3,LVIR_BOUNDS,&box) || !RectVisible(paint.hdc,&box)) continue;
             const auto& row=job.rows[rowIndex[i]];
             const auto y=(box.top+box.bottom)/2;
-            usageBar(paint.hdc,{box.left+px(6),y-px(3),box.right-px(14),y+px(3)},double(row.size)/job.total,spaceColor(i));
+            usageBar(paint.hdc,{box.left+px(6),y-px(3),box.right-px(14),y+px(3)},double(row.size)/spaceTotal(),spaceColor(i));
         }
         return result;
     }
     if (header->code==LVN_ITEMCHANGED || header->code==LVN_ODSTATECHANGED) {
+        if (selectingSpace) return 0;
+        stopSpaceSelection();
         const RECT dirty{content.left,px(214),content.right,content.bottom};
         InvalidateRect(hwnd,&dirty,FALSE);
     }
@@ -887,11 +1250,11 @@ LRESULT Window::spaceNotify(NMHDR* header) {
             value=formatSize(row.size);
             if (waiting) value=tr(scanning?Text::Pending:Text::Stopped);
             if (running) value=tr(scanning?Text::Counting:Text::Stopped);
-            if (running && row.size) value=L"≈ "+formatSize(row.size);
+            if (running && scanning && row.size) value=L"≈ "+formatSize(row.size);
             if (row.state==SizeState::Partial && !row.size) value=tr(Text::Unavailable);
             break;
         case 2:
-            if (row.size || row.state==SizeState::Complete) value=percent(row.size,job.total);
+            if (row.size || row.state==SizeState::Complete) value=percent(row.size,spaceTotal());
             break;
         }
     }

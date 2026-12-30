@@ -143,7 +143,7 @@ void Window::finishJob(unsigned number) {
     auto& job=*std::ranges::find(jobs,number,&Job::number);
     const auto completedJob=job.progress;
     std::unordered_map<wstring,wstring> renamed;
-    spaceHistory.clear();
+    spacePrefetch.clear();
     {
         std::unique_lock guard(completedJob->lock);
         if (job.action==CompressZip || job.action==Extract) {

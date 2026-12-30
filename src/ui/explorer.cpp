@@ -433,9 +433,12 @@ void Window::driveCommand(Command action) {
     if (action==Open) return navigate(root);
     if (action==NewTab) return openTab(root);
     if (action==NewWindow) {launch(root);return;}
-    if (action==DriveSearch || action==DriveSpace) {
+    if (action==DriveSpace) {
+        if (tool==Tool::Space) return changeSpaceRoot(root);
+        return showTool(Tool::Space,root);
+    }
+    if (action==DriveSearch) {
         navigate(root);
-        if (action==DriveSpace) return showTool(Tool::Space);
         return command(Fast,0);
     }
     if (action==Pin) {

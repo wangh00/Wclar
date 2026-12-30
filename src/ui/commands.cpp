@@ -540,6 +540,7 @@ void Window::menu(POINT point,bool context) {
 }
 
 void Window::chooseMenu(Command source,int result,POINT point) {
+    if (source==DiffMenu) return diffMenu(result);
     if (source==TextOptions) return previewAction(TextOptions,result);
     if (source==RemoteConnections) return connections(result);
     if (source==SyncFolders) return toolCommand(SyncFolders,result);
@@ -694,6 +695,7 @@ void Window::paste(const Path& destination,bool link) {
 }
 
 void Window::command(Command action,int index) {
+    if (tool==Tool::TextDiff && action>=DiffMenu) return diffCommand(action,index);
     if (action==SpaceView || action==SpaceCrumb || action==SpaceDrives) return toolCommand(action,index);
     if (action>=FitImage && action<=NumberPreview) return previewAction(action,index);
     if (action==CompareOptions) return compareOptions();
@@ -1368,6 +1370,35 @@ bool Window::key(MSG& msg) {
     }
     const bool ctrl=GetKeyState(VK_CONTROL)<0, shift=GetKeyState(VK_SHIFT)<0, alt=GetKeyState(VK_MENU)<0;
     const auto key=msg.wParam;
+    if (tool==Tool::TextDiff && (msg.hwnd==diffEdit[0] || msg.hwnd==diffEdit[1])) {
+        if (ctrl && !alt && key=='F') {findDiff(true);return true;}
+        if (ctrl && !alt && key=='G') {diffCommand(DiffJump,0);return true;}
+        if (ctrl && !alt && key=='S') {saveDiff(diffView.side);return true;}
+        if (alt && !ctrl && (key==VK_LEFT || key==VK_RIGHT)) {
+            mergeDiff(key==VK_RIGHT,shift?1:0);
+            return true;
+        }
+        if (key==VK_F3 && !diffView.query.empty()) {findDiff(false,shift);return true;}
+        if (key==VK_ESCAPE && !diffView.query.empty()) {
+            diffView.query.clear();
+            refreshReport();
+            return true;
+        }
+        if (key==VK_ESCAPE && diffView.details) {diffCommand(DiffBytes,0);return true;}
+        if (key==VK_TAB && !alt && !ctrl) {
+            SetFocus(diffEdit[msg.hwnd==diffEdit[0]?1:0]);
+            return true;
+        }
+        if (ctrl && !alt && key=='A') {
+            SendMessageW(msg.hwnd,EM_SETSEL,0,-1);
+            return true;
+        }
+        if (ctrl && !alt && key=='V') {
+            SendMessageW(msg.hwnd,WM_PASTE,0,0);
+            return true;
+        }
+        if (key!=VK_F3 && key!=VK_F5 && key!=VK_ESCAPE && key!=VK_F6 && !(ctrl && key=='R')) return false;
+    }
     const bool editPath=!shift && ((ctrl && !alt && key=='L') || (alt && !ctrl && key=='D') || (!alt && !ctrl && key==VK_F4));
     if (tool==Tool::Space) {
         if (editPath || (alt && key==VK_DOWN)) {
@@ -1514,8 +1545,8 @@ bool Window::key(MSG& msg) {
         if (key==VK_ESCAPE) {showTool(Tool::Browse);return true;}
         if (reload && !alt && !shift) {command(ScanAgain);return true;}
         if (tool==Tool::TextDiff && (key==VK_F3 || key==VK_RETURN)) {
-            if (report->root.empty() || report->right.empty()) {
-                command(report->root.empty()?PickRoot:PickRight);
+            if (!report->hasText(0) || !report->hasText(1)) {
+                command(report->hasText(0)?PickRight:PickRoot);
                 return true;
             }
             if (key==VK_RETURN) return false;
