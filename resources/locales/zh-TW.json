@@ -28,6 +28,7 @@
   "DiffChunk": "整個差異區塊",
   "DiffEvery": "全部差異",
   "DiffSaveAs": "另存新檔…",
+  "DiffDiscard": "文字比對有尚未儲存的變更。要捨棄這些變更嗎？",
   "DiffSaveLeft": "左側另存新檔",
   "DiffSaveRight": "右側另存新檔",
   "DiffGo": "跳至行、行:欄或 @位元組偏移",

@@ -85,7 +85,15 @@ void Pane::stopIndex() {
     engine.reset();
 }
 
+void Pane::cancelFilter() {
+    if (!pendingFilter) return;
+    pendingFilter->cancelled=true;
+    pendingFilter.reset();
+}
+
 void Pane::stop(bool keepIndex) {
+    cancelFilter();
+    appliedFilter.clear();
     if (!keepIndex) stopIndex();
     if (sizing) sizing->cancelled=true;
     sizing.reset();
@@ -111,7 +119,8 @@ void Pane::stop(bool keepIndex) {
     loading = false;
 }
 
-void Pane::rebuild(bool restore) {
+void Pane::rebuild(bool restore,vector<const Entry*>* filtered) {
+    cancelFilter();
     rebuilding = true;
     auto& tab = current();
     const bool replacing=ListView_GetItemCount(list)>0 || (restore && !tab.selection.empty());
@@ -119,7 +128,8 @@ void Pane::rebuild(bool restore) {
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
     }
-    populateRows();
+    populateRows(filtered);
+    appliedFilter=tab.filter;
     ListView_SetItemCountEx(list, static_cast<int>(visible.size()), LVSICF_NOSCROLL);
     int top = -1, first = -1;
     if (restore && (!tab.selection.empty() || !tab.top.empty())) {

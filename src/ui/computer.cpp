@@ -51,7 +51,6 @@ void Window::releaseDrive(const Path& root,DWORD serial,bool eject) {
         }
     };
     if (report && (under(report->root,root) || under(report->right,root))) showTool(Tool::Computer);
-    if (under(lastSpaceRoot,root)) lastSpaceRoot.clear();
     if (tool==Tool::Shell && under(archivePath,root)) showTool(Tool::Computer);
     for (int side=0;side<2;++side) {
         auto& p=panes[side];

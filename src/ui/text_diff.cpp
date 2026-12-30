@@ -3,6 +3,7 @@
 #include "app/update.h"
 #include <commdlg.h>
 #include <Scintilla.h>
+#include <ILoader.h>
 #include <winrt/base.h>
 
 namespace {
@@ -30,6 +31,7 @@ LRESULT CALLBACK editProc(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PT
         const auto source=RemovePropW(edit,jsonSource);
         if (source) sci(edit,SCI_RELEASEDOCUMENT,0,LPARAM(source));
     }
+    if (owner.tool!=Tool::TextDiff) return DefSubclassProc(edit,msg,w,l);
     if (msg==WM_PASTE) {
         if (owner.diffView.formatted) return 0;
         if (!OpenClipboard(owner.hwnd)) {
@@ -176,12 +178,66 @@ void Window::jsonView(bool formatted) {
     layoutDiff();
 }
 
-void Window::loadDiff(int side,const wstring& value) {
+struct DiffLoad {
+    Scintilla::ILoader* documents[2]{};
+    std::atomic_bool ready=false;
+    ~DiffLoad() {
+        for (auto doc:documents) if (doc) doc->Release();
+    }
+};
+
+bool Window::prepareDiff() {
+    if (diffView.load) return diffView.load->ready;
+    if (report->book || !report->issue.empty()) return true;
+    const auto& contents=report->text->content;
+    constexpr size_t loadThreshold=512*1024;
+    if (std::ranges::none_of(contents,[](const auto& value){return value && value->size()>=loadThreshold;})) return true;
+
+    // SCI_CREATELOADER resets the host's folding state. Leave both live editors untouched.
+    const auto host=CreateWindowW(L"Scintilla",L"",WS_CHILD,0,0,0,0,hwnd,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if (!host) return true;
+    auto load=std::make_shared<DiffLoad>();
+    for (int side=0;side<2;++side) {
+        if (!contents[side] || contents[side]->size()<loadThreshold) continue;
+        load->documents[side]=reinterpret_cast<Scintilla::ILoader*>(
+            SendMessageW(host,SCI_CREATELOADER,contents[side]->size(),SC_DOCUMENTOPTION_STYLES_NONE));
+    }
+    DestroyWindow(host);
+    diffView.load=load;
+    std::thread([load,job=report,window=hwnd] {
+        const auto& diff=*job->text;
+        for (int side=0;side<2 && !job->cancelled;++side) {
+            auto& doc=load->documents[side];
+            if (!doc) continue;
+            const auto& file=diff.json?diff.json->sources[side]:diff.files[side];
+            const bool utf8=file && file->code==CP_UTF8;
+            const auto converted=utf8?std::string{}:winrt::to_string(*diff.content[side]);
+            const auto bytes=utf8?std::string_view(file->bytes).substr(file->bom):std::string_view(converted);
+            if (doc->AddData(bytes.data(),bytes.size())!=SC_STATUS_OK) std::exchange(doc,nullptr)->Release();
+        }
+        load->ready=true;
+        PostMessageW(window,DiffReady,reinterpret_cast<WPARAM>(job.get()),0);
+    }).detach();
+    return false;
+}
+
+void Window::loadDiff(int side,const wstring& value,const TextComparison::File* file) {
     const auto edit=diffEdit[side];
     syncing=true;
     sci(edit,SCI_SETREADONLY,0);
-    const auto text=winrt::to_string(value);
-    sci(edit,SCI_SETTEXT,0,LPARAM(text.c_str()));
+    const auto document=file && diffView.load?std::exchange(diffView.load->documents[side],nullptr):nullptr;
+    if (document) {
+        sci(edit,SCI_SETDOCPOINTER,0,LPARAM(document->ConvertToDocument()));
+        document->Release();
+        sci(edit,SCI_SETCODEPAGE,SC_CP_UTF8);
+    }
+    if (!document) {
+        const bool utf8=file && file->code==CP_UTF8;
+        const auto text=utf8?std::string{}:winrt::to_string(value);
+        sci(edit,SCI_SETUNDOCOLLECTION,0);
+        sci(edit,SCI_SETTEXT,0,LPARAM(utf8?file->bytes.c_str()+file->bom:text.c_str()));
+    }
+    sci(edit,SCI_SETUNDOCOLLECTION,1);
     sci(edit,SCI_EMPTYUNDOBUFFER);
     sci(edit,SCI_SETSAVEPOINT);
     sci(edit,SCI_GOTOPOS);
@@ -262,6 +318,8 @@ void Window::diffNotify(NMHDR* header) {
     const int side=header->hwndFrom==diffEdit[1];
     const auto edit=diffEdit[side],peer=diffEdit[!side];
     const auto& note=*reinterpret_cast<const SCNotification*>(header);
+    if (header->code==SCN_SAVEPOINTLEFT) diffView.unsaved|=1u<<side;
+    if (header->code==SCN_SAVEPOINTREACHED) diffView.unsaved&=~(1u<<side);
     if (header->code==SCN_ZOOM && peer) {
         const int zoom=sci(edit,SCI_GETZOOM);
         diffView.drawing=true;
@@ -323,7 +381,6 @@ void Window::applyDiff() {
     view.listTop=0;
     view.selectedFrom=-1;
     view.navigation.clear();
-    view.paintedFrom=view.paintedTo=0;
     const auto* result=report->cancelled || !report->issue.empty()?nullptr:report->text.get();
     for (int side=0;side<2;++side) {
         const auto edit=diffEdit[side];
@@ -337,13 +394,8 @@ void Window::applyDiff() {
         const int digits=int(std::to_string(view.lineBase[side]+count).size());
         sci(edit,SCI_SETMARGINWIDTHN,0,std::max(px(39),sci(edit,SCI_TEXTWIDTH,STYLE_LINENUMBER,LPARAM("9"))*(digits+1)));
         sci(edit,SCI_SETMARGINTYPEN,0,view.book?SC_MARGIN_RTEXT:SC_MARGIN_NUMBER);
-        if (view.book) {
-            for (int i=0;i<count;++i) {
-                const auto number=std::to_string(view.lineBase[side]+i+1);
-                sci(edit,SCI_MARGINSETTEXT,i,LPARAM(number.c_str()));
-                sci(edit,SCI_MARGINSETSTYLE,i,STYLE_LINENUMBER);
-            }
-        }
+        view.paintedFrom[side]=view.paintedTo[side]=0;
+        view.marginFrom[side]=view.marginTo[side]=0;
         sci(edit,SCI_SHOWLINES,0,count-1);
         sci(edit,SCI_MARKERDELETEALL,WPARAM(-1));
         sci(edit,SCI_ANNOTATIONCLEARALL);
@@ -384,6 +436,7 @@ void Window::applyDiff() {
     if (!result || result->changes.empty()) {
         view.current=-1;
         view.drawing=false;
+        if (result && view.book) paintDiffRange();
         return refreshReport();
     }
     const auto& rows=result->rows;
@@ -426,14 +479,20 @@ void Window::applyDiff() {
     };
     for (int i=0;i<int(rows.size());++i) {
         const auto& row=rows[i];
-        if (matches(row) || row.left<0 || row.right<0) {
+        const bool changed=matches(row);
+        if (changed || row.left<0 || row.right<0) {
             collapse(i);
             same=i+1;
         }
-        if (matches(row)) {
+        if (changed) {
             const auto shade=row.moved>=0?RGB(128,115,227):row.left<0?color(1):row.right<0?color(0):RGB(211,145,36);
             const int position=MulDiv(i,10000,int(rows.size()));
             if (view.marks.empty() || view.marks.back().first!=position) view.marks.emplace_back(position,shade);
+        }
+        if (!view.wrap && row.left>=0 && row.right>=0 && !padding[0] && !padding[1]) {
+            last[0]=row.left;
+            last[1]=row.right;
+            continue;
         }
         int heights[2]{};
         for (int side=0;side<2;++side) {
@@ -442,11 +501,12 @@ void Window::applyDiff() {
             const auto edit=diffEdit[side];
             pad(side);
             last[side]=lineIndex;
+            heights[side]=1;
+            if (!view.wrap) continue;
             const auto text=result->lines[side][lineIndex];
             const int width=diffBox[side].right-diffBox[side].left-px(94);
             const bool fits=int(text.size())*px(18)<width && text.find(L'\t')==std::wstring_view::npos;
-            heights[side]=view.wrap && !fits?sci(edit,SCI_WRAPCOUNT,lineIndex):1;
-
+            if (!fits) heights[side]=sci(edit,SCI_WRAPCOUNT,lineIndex);
         }
         padding[0]+=std::max(0,heights[1]-heights[0]);
         padding[1]+=std::max(0,heights[0]-heights[1]);
@@ -469,64 +529,73 @@ void Window::applyDiff() {
 void Window::paintDiffRange() {
     auto& view=diffView;
     const auto& diff=*report->text;
-    if (diff.changes.empty()) return;
-    int first=0,last=int(diff.rows.size());
-    if (diff.changes.size()>800) {
-        first=last;
-        last=0;
-        for (int side=0;side<2;++side) {
-            const auto edit=diffEdit[side];
-            const int top=sci(edit,SCI_GETFIRSTVISIBLELINE);
-            const int count=sci(edit,SCI_LINESONSCREEN);
-            const auto rowAt=[&](int visible) {
-                const int lineIndex=sci(edit,SCI_DOCLINEFROMVISIBLE,visible);
-                const int pos=sci(edit,SCI_POSITIONFROMLINE,lineIndex);
-                if (lineIndex<0 || pos<0) return int(diff.rows.size());
-                const auto& offsets=diff.positions[side];
-                return int(std::ranges::lower_bound(offsets,pos,{},&TextComparison::Position::editor)-offsets.begin());
-            };
-            first=std::min(first,rowAt(top));
-            last=std::max(last,rowAt(top+count+2));
-        }
-        if (first>=view.paintedFrom && last<=view.paintedTo) return;
-        first=std::max(0,first-64);
-        last=std::min(int(diff.rows.size()),last+64);
-    }
-    if (view.paintedFrom==first && view.paintedTo==last) return;
     view.drawing=true;
-    const auto render=[&](int begin,int end,bool add) {
-        if (begin>=end) return;
+    for (int side=0;side<2;++side) {
+        const auto edit=diffEdit[side];
+        const int top=sci(edit,SCI_GETFIRSTVISIBLELINE);
+        const int bottom=top+sci(edit,SCI_LINESONSCREEN)+2;
+        const int startLine=sci(edit,SCI_DOCLINEFROMVISIBLE,top);
+        const int endLine=sci(edit,SCI_DOCLINEFROMVISIBLE,bottom);
+        const int count=sci(edit,SCI_GETLINECOUNT);
+        const int stop=endLine<0?count:std::min(count,endLine+1);
+        if (view.book && (startLine<view.marginFrom[side] || stop>view.marginTo[side])) {
+            const int from=std::max(0,startLine-32),to=std::min(count,stop+32);
+            for (int i=from;i<to;++i) {
+                if (i>=view.marginFrom[side] && i<view.marginTo[side]) continue;
+                const auto label=std::to_string(view.lineBase[side]+i+1);
+                sci(edit,SCI_MARGINSETTEXT,i,LPARAM(label.c_str()));
+                sci(edit,SCI_MARGINSETSTYLE,i,STYLE_LINENUMBER);
+            }
+            view.marginFrom[side]=from;
+            view.marginTo[side]=to;
+        }
         const auto& changes=diff.changes;
-        auto it=std::ranges::lower_bound(changes,begin,{},&TextComparison::Change::row);
-        int previous=-1;
-        for (;it!=changes.end() && it->row<end;++it) {
-            const auto& row=diff.rows[it->row];
-            if (view.category && row.category()!=view.category) continue;
-            const int mark=row.moved>=0?movedTint:row.category()==3?modifiedTint:tint;
-            for (int side=0;side<2;++side) {
+        if (changes.empty()) continue;
+        auto& oldFirst=view.paintedFrom[side];
+        auto& oldLast=view.paintedTo[side];
+        int first=0,last=int(diff.rows.size());
+        if (changes.size()>800) {
+            const auto& offsets=diff.positions[side];
+            const int pos=sci(edit,SCI_POSITIONFROMLINE,startLine);
+            first=std::max(0,int(std::ranges::upper_bound(offsets,pos,{},&TextComparison::Position::editor)-offsets.begin())-1);
+            if (stop<count) {
+                const int end=sci(edit,SCI_POSITIONFROMLINE,stop);
+                last=int(std::ranges::lower_bound(offsets,end,{},&TextComparison::Position::editor)-offsets.begin());
+            }
+            if (first>=oldFirst && last<=oldLast) continue;
+            first=std::max(0,first-48);
+            last=std::min(int(diff.rows.size()),last+48);
+        }
+        if (oldFirst==first && oldLast==last) continue;
+        if (view.highlight) sci(edit,SCI_SETINDICATORCURRENT,changeIndicator);
+        const auto render=[&](int begin,int end,bool add) {
+            if (begin>=end) return;
+            auto it=std::ranges::lower_bound(changes,begin,{},&TextComparison::Change::row);
+            int previous=-1;
+            for (;it!=changes.end() && it->row<end;++it) {
+                const auto& row=diff.rows[it->row];
                 const int lineIndex=row.number(side);
-                if (lineIndex<0) continue;
-                const auto edit=diffEdit[side];
+                if (lineIndex<0 || (view.category && row.category()!=view.category)) continue;
+                const int mark=row.moved>=0?movedTint:row.category()==3?modifiedTint:tint;
                 if (previous!=it->row && add) sci(edit,SCI_MARKERADDSET,lineIndex,(1<<mark)|(1<<edge));
                 if (previous!=it->row && !add) {
                     sci(edit,SCI_MARKERDELETE,lineIndex,mark);
                     sci(edit,SCI_MARKERDELETE,lineIndex,edge);
                 }
+                previous=it->row;
                 const auto& part=it->part[side];
                 if (!view.highlight || part.start==part.end) continue;
-                sci(edit,SCI_SETINDICATORCURRENT,changeIndicator);
                 if (add) sci(edit,SCI_SETINDICATORVALUE,int(it-changes.begin())+1);
                 sci(edit,add?SCI_INDICATORFILLRANGE:SCI_INDICATORCLEARRANGE,part.start,part.end-part.start);
             }
-            previous=it->row;
-        }
-    };
-    render(view.paintedFrom,std::min(first,view.paintedTo),false);
-    render(std::max(last,view.paintedFrom),view.paintedTo,false);
-    render(first,std::min(last,view.paintedFrom),true);
-    render(std::max(first,view.paintedTo),last,true);
-    view.paintedFrom=first;
-    view.paintedTo=last;
+        };
+        render(oldFirst,std::min(first,oldLast),false);
+        render(std::max(last,oldFirst),oldLast,false);
+        render(first,std::min(last,oldFirst),true);
+        render(std::max(first,oldLast),last,true);
+        oldFirst=first;
+        oldLast=last;
+    }
     view.drawing=false;
 }
 
@@ -687,6 +756,8 @@ void Window::drawDiffList(HDC dc) {
 }
 
 void Window::pasteLarge(int side,wstring value) {
+    if (!discardDiff(1u<<side)) return;
+    diffView.unsaved|=1u<<side;
     auto inputs=report->inputs;
     Path paths[]{report->root,report->right};
     inputs[side]=std::make_shared<const wstring>(std::move(value));
@@ -732,10 +803,10 @@ void Window::drawDiff(HDC dc) {
     for (int side=0;side<2;++side) {
         const auto& path=side?report->right:report->root;
         const RECT header{side?middle+px(24):left,px(62),side?right:middle-px(24),px(100)};
-        const bool edited=(diffDirty&(1u<<side)) || (path.empty() && !view.source[side].empty());
+        const bool edited=view.unsaved&(1u<<side);
         const auto& name=path.empty()?view.source[side]:path;
         const bool filled=report->hasText(side) || (diffDirty&(1u<<side));
-        const int saveWidth=filled && !view.book?px(38):0;
+        const int saveWidth=filled && (!view.book || edited)?px(38):0;
         const auto caption=name.empty()?wstring(tr(filled?(side?Text::DiffRight:Text::DiffLeft):
             (side?Text::PickRightFile:Text::PickLeftFile))):name.filename().native();
         button(dc,{header.left,header.top,header.right-saveWidth,header.bottom},side?PickRight:PickRoot,active,0,L"\uE8A5",
@@ -1084,6 +1155,7 @@ void Window::diffCommand(Command action,int index) {
         std::swap(report->inputs[0],report->inputs[1]);
         std::swap(report->root,report->right);
         view.side=1-view.side;
+        view.unsaved=(view.unsaved>>1)|((view.unsaved&1)<<1);
         diffDirty=(diffDirty>>1)|((diffDirty&1)<<1);
         compareEdits();
         return layoutDiff();
@@ -1156,7 +1228,7 @@ void Window::diffMenu(int choice) {
         menu.add(55,tr(Text::DiffGo),L"\uE751",L"Ctrl+G");
         if (!view.formatted) menu.add(56,tr(Text::DiffDetail),L"\uE943",L"",view.details);
         menu.add(58,tr(Text::DiffListTitle),L"\uE8FD",L"",view.list);
-        if (!view.book) menu.add(57,tr(view.formatted?Text::JsonSaveSource:Text::DiffSaveAs),L"\uE792",L"Ctrl+S");
+        if (!view.book || (view.unsaved&(1u<<view.side))) menu.add(57,tr(view.formatted?Text::JsonSaveSource:Text::DiffSaveAs),L"\uE792",L"Ctrl+S");
         if (view.current>=0 && !scanning && !diffDirty) {
             menu.add(59,tr(view.book?Text::DiffPageExport:Text::DiffExportTitle),L"\uEDE1");
             if (view.formatted) menu.add(66,tr(Text::JsonCopyPath),L"\uE8C8");
@@ -1368,7 +1440,8 @@ void Window::exportDiff() {
 
 void Window::saveDiff(int side) {
     const bool dirty=(diffDirty&(1u<<side))!=0;
-    if (scanning || diffView.book || (!dirty && !report->inputs[side])) return;
+    if (scanning || (!dirty && !report->inputs[side])) return;
+    if (diffView.book && !(diffView.unsaved&(1u<<side))) return;
     auto& view=diffView;
     const auto& path=view.source[side];
     wchar_t name[32768]{};
@@ -1406,7 +1479,9 @@ void Window::saveDiff(int side) {
     view.source[side]=name;
     diffDirty=0;
     KillTimer(hwnd,33);
+    if (view.formatted) jsonView(false);
     sci(diffEdit[side],SCI_SETSAVEPOINT);
+    view.unsaved&=~(1u<<side);
     beginReport(std::move(paths[0]),std::move(paths[1]),false,std::move(inputs));
 }
 

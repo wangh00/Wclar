@@ -142,11 +142,19 @@ bool Pane::grouped() const {
     return t.group && (t.group!=5 || t.searching());
 }
 
-void Pane::populateRows() {
+void Pane::populateRows(vector<const Entry*>* filtered) {
     visible.clear();
     groupRows.clear();
     headings.clear();
     const auto& t=current();
+    if (filtered && !grouped() && t.filters.empty()) {
+        visible.swap(*filtered);
+        return;
+    }
+    const auto& source=filtered?*filtered:order;
+    std::optional<RowFilters> columnFilters;
+    if (filtered) columnFilters.emplace().filters=t.filters;
+    const RowFilters& criteria=filtered?*columnFilters:static_cast<const RowFilters&>(t);
     const bool prefiltered=t.fast || (t.recursive && scan->criteria==t);
     if (prefiltered && !grouped()) {
         visible=order;
@@ -162,14 +170,14 @@ void Pane::populateRows() {
     const auto now=(Bytes(clock.dwHighDateTime)<<32)|clock.dwLowDateTime;
     const auto matches=[&](const Entry& entry,Bytes size) {
         const auto found=media.find(&entry);
-        return t.accepts(entry,now,size,found==media.end()?nullptr:&found->second);
+        return criteria.accepts(entry,now,size,found==media.end()?nullptr:&found->second);
     };
     if (!grouped()) {
         if (t.filters.empty() && t.filter.empty()) {
             visible=order;
             return;
         }
-        for (auto entry:order)
+        for (auto entry:source)
             if (matches(*entry,rowSize(*entry))) visible.push_back(entry);
         return;
     }
@@ -203,7 +211,7 @@ void Pane::populateRows() {
     const bool orderedDates=t.group==2 && t.downloads && !t.searching() && t.sort==1;
     const Path* parent=nullptr;
     vector<const Entry*>* siblings=nullptr;
-    for (auto entry:order) {
+    for (auto entry:source) {
         const auto size=rowSize(*entry);
         if (!prefiltered && !matches(*entry,size)) continue;
         wstring key;

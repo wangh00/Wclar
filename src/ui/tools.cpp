@@ -120,7 +120,10 @@ void Window::hint(Command action) {
 }
 
 void Window::showTool(Tool next,Path left,Path right) {
-    if (tool==next && !left.empty()) return beginReport(left,right);
+    if (tool==next && !left.empty()) {
+        if (tool==Tool::TextDiff && !discardDiff()) return;
+        return beginReport(left,right);
+    }
     if (tool==next) return;
     networkRequest.reset();
     if (next==Tool::Compare && left.empty()) {
@@ -130,7 +133,7 @@ void Window::showTool(Tool next,Path left,Path right) {
         quickCompare=false;
         exclusions.clear();
     }
-    if (next==Tool::TextDiff && tool==Tool::Browse && left.empty() && right.empty()) {
+    if (next==Tool::TextDiff && !diffDraft && tool==Tool::Browse && left.empty() && right.empty()) {
         for (int i=0;i<=int(dual);++i) {
             auto& p=panes[i];
             if (isRemote(p.current().path) || ListView_GetSelectedCount(p.list)>2) continue;
@@ -143,11 +146,10 @@ void Window::showTool(Tool next,Path left,Path right) {
             if (files.size()==1) (i?right:left)=files.front();
         }
     }
-    if (next==Tool::Space && left.empty()) {
-        if (tool!=Tool::Browse || tab().path==spaceBrowsePath) left=lastSpaceRoot;
-        if (left.empty() && tool==Tool::Computer) left=places.front().path;
+    if (next==Tool::Space) {
+        if (left.empty()) left=places.front().path;
+        if (isRemote(left)) return showError(hwnd,tr(Text::RemoteUnsupported));
     }
-    if (next==Tool::Space && isRemote(left.empty()?tab().path:left)) return showError(hwnd,tr(Text::RemoteUnsupported));
     if (tool==Tool::Computer && next==Tool::Browse) {
         KillTimer(hwnd,35);
         pressMotion={};
@@ -170,14 +172,21 @@ void Window::showTool(Tool next,Path left,Path right) {
     hint(ShowTool);
     if (tool==Tool::TextDiff) {
         KillTimer(hwnd,33);
-        diffDirty=0;
         KillTimer(hwnd,34);
-        diffView={};
-        for (auto& edit:diffEdit) DestroyWindow(std::exchange(edit,nullptr));
+        if (diffView.unsaved) {
+            KillTimer(hwnd,30);
+            diffView.filter=reportFilter;
+            diffView.comparing=std::exchange(scanning,false);
+            for (auto edit:diffEdit) ShowWindow(edit,SW_HIDE);
+            diffDraft=std::move(report);
+        }
+        if (!diffView.unsaved) {
+            diffDirty=0;
+            diffView={};
+            for (auto& edit:diffEdit) DestroyWindow(std::exchange(edit,nullptr));
+        }
     }
     if (tool==Tool::Space) {
-        lastSpaceRoot=report->ready && !report->issue.empty()?Path{}:report->root;
-        spaceBrowsePath=tab().path;
         ListView_SetItemCount(results,0);
         spaceFiles.clear();
         spaceGroup=-1;
@@ -195,6 +204,21 @@ void Window::showTool(Tool next,Path left,Path right) {
     cardCursor=-1;
     revealTree.clear();
     tool=next;
+    if (tool==Tool::TextDiff && diffDraft) {
+        KillTimer(hwnd,30);
+        ListView_SetItemCount(results,0);
+        rowIndex.clear();
+        releaseReport();
+        report=std::move(diffDraft);
+        reportFilter=diffView.filter;
+        filterFrom=0;
+        scanning=diffView.comparing;
+        if (scanning) SetTimer(hwnd,30,100,nullptr);
+        if (diffDirty && !diffView.manual) SetTimer(hwnd,33,180,nullptr);
+        layout();
+        SetFocus(diffEdit[diffView.side]);
+        return;
+    }
     if (tool==Tool::TextDiff) {
         static_cast<DiffSettings&>(diffView)=diffSettings;
         diffView.details=diffView.options.mode==DiffMode::Bytes;
@@ -248,7 +272,13 @@ void Window::releaseReport() {
     report.reset();
 }
 
+bool Window::discardDiff(unsigned sides) const {
+    return !(diffView.unsaved&sides) ||
+        MessageBoxW(hwnd,tr(Text::DiffDiscard),L"Wclar",MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2)==IDYES;
+}
+
 void Window::compareEdits(bool reload,int picked,Path file) {
+    if (picked>=0 && !discardDiff(1u<<picked)) return;
     KillTimer(hwnd,33);
     const bool formatted=diffView.formatted;
     if (formatted) jsonView(false);
@@ -261,6 +291,7 @@ void Window::compareEdits(bool reload,int picked,Path file) {
     auto inputs=report->inputs;
     for (int side=0;side<2;++side) {
         if (side==picked) {
+            diffView.unsaved&=~(1u<<side);
             diffView.source[side].clear();
             paths[side]=std::move(file);
             inputs[side].reset();
@@ -303,11 +334,12 @@ void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::In
         spaceMarks.clear();
         spaceWindows.push_back(this);
         for (const auto peer:spaceWindows) {
-            if (!peer->scanning || peer->report->superseded || !peer->report->matchesSpace(root,hidden)) continue;
-            if (forceSpace) {
+            if (!peer->scanning || peer->report->superseded || peer->report->hidden!=hidden) continue;
+            if (forceSpace && under(peer->report->root,root)) {
                 peer->report->superseded=true;
                 continue;
             }
+            if (!peer->report->matchesSpace(root,hidden)) continue;
             report=peer->report;
             scanning=true;
             scanStarted=peer->scanStarted;
@@ -328,11 +360,15 @@ void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::In
             const auto matches=[&](const auto& previous){return previous->matchesSpace(root,hidden);};
             const auto child=std::ranges::find_if(spacePrefetch,matches);
             if (child!=spacePrefetch.end()) {
-                spaceHistory.push_front(std::move(*child));
+                report=std::move(*child);
                 spacePrefetch.erase(child);
+                rememberSpace();
             }
             const auto saved=std::ranges::find_if(spaceHistory,matches);
-            if (saved!=spaceHistory.end()) report=*saved;
+            if (saved!=spaceHistory.end()) {
+                report=*saved;
+                std::rotate(spaceHistory.begin(),saved,saved+1);
+            }
         }
         if (report) {
             cachedSpace=true;
@@ -351,6 +387,7 @@ void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::In
     report->right=std::move(right);
     report->hidden=hidden;
     if (tool==Tool::TextDiff) {
+        diffView.load.reset();
         if (page>=0) report->book=diffView.book;
         report->page=page;
         report->previewLarge=previewLarge;
@@ -379,7 +416,10 @@ void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::In
     displayedScanned=displayedChecked=0;
     if (tool==Tool::Space) report->spaceTarget=hwnd;
     scanStarted=GetTickCount64();
-    std::thread(&Analysis::run,report).detach();
+    std::thread([job=report,window=hwnd] {
+        job->run();
+        if (job->tool==Tool::TextDiff) PostMessageW(window,DiffReady,reinterpret_cast<WPARAM>(job.get()),0);
+    }).detach();
     SetTimer(hwnd,30,100,nullptr);
     refreshReport();
 }
@@ -413,12 +453,13 @@ void Window::displayRows() {
                 report->inputs[side]=diff.content[side];
                 diffView.files[side]=diff.json && report->issue.empty()?diff.json->sources[side]:diff.files[side];
                 diffView.source[side]=side?report->right:report->root;
-                loadDiff(side,*diff.content[side]);
+                loadDiff(side,*diff.content[side],diffView.files[side].get());
             }
             if (diff.json && report->issue.empty()) jsonView(true);
             if (paged!=bool(diffView.book)) layoutDiff();
             if (diff.changes.empty()) reportFilter=0;
         }
+        diffView.load.reset();
         applyDiff();
         if (report->cancelled || !report->issue.empty()) diffView.jump.clear();
         if (!report->cancelled && report->text && report->text->json) {

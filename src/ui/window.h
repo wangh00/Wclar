@@ -167,7 +167,14 @@ struct Pane {
     int gridColumns() const;
     bool scrolling=false,restoringResults=false;
     int tabWheel=0;
-    void populateRows();
+    struct NameFilter {
+        vector<const Entry*> matches;
+        std::atomic_bool cancelled=false, ready=false;
+    };
+    std::shared_ptr<NameFilter> pendingFilter;
+    wstring appliedFilter;
+    void cancelFilter();
+    void populateRows(vector<const Entry*>* filtered=nullptr);
     void updateSizeRows();
     bool grouped() const;
     int firstVisible() const;
@@ -206,7 +213,7 @@ struct Pane {
     void snapshot(Location& location) const;
     void stopIndex();
     void stop(bool keepIndex = false);
-    void rebuild(bool restore);
+    void rebuild(bool restore,vector<const Entry*>* filtered=nullptr);
     void consume();
 };
 
@@ -226,6 +233,7 @@ struct PlaceItem {
     Path path;
 };
 
+constexpr UINT FilterReady=WM_APP+37, DiffReady=WM_APP+38;
 constexpr UINT PlanReady=WM_APP+34, SettingsFailed=WM_APP+35;
 constexpr UINT NetworkReady=WM_APP+30, PinsReady=WM_APP+31;
 constexpr UINT ViewChanged=WM_APP+32, FileActionDone=WM_APP+33;
@@ -673,6 +681,8 @@ struct Window {
     HWND diffEdit[2]{};
     RECT diffBox[2]{};
     unsigned diffDirty=0;
+    std::shared_ptr<Analysis> diffDraft;
+    bool discardDiff(unsigned sides=3) const;
     struct DiffSettings {
         DiffOptions options;
         int context=1;
@@ -681,6 +691,10 @@ struct Window {
         void restore(unsigned flags);
     } diffSettings;
     struct : DiffSettings {
+        unsigned unsaved=0;
+        bool comparing=false;
+        std::shared_ptr<struct DiffLoad> load;
+        int filter=0;
         TextComparison::Files files;
         Path source[2];
         int anchor=-1,category=0,page=0,searchScope=0;
@@ -694,7 +708,8 @@ struct Window {
         int hoverChange=-1;
         wstring query;
         vector<int> navigation;
-        int paintedFrom=0,paintedTo=0;
+        int paintedFrom[2]{},paintedTo[2]{};
+        int marginFrom[2]{},marginTo[2]{};
         int selectedFrom=-1,selectedTo=0;
         int split=50,current=-1,side=0;
         bool drawing=false;
@@ -711,9 +726,9 @@ struct Window {
     size_t displayedScanned=0,displayedChecked=0;
     inline static std::deque<std::shared_ptr<Analysis>> spaceHistory,spacePrefetch;
     inline static vector<Window*> spaceWindows;
-    Path lastSpaceRoot,spaceBrowsePath;
     HWND skippedDialog{};
     void releaseReport();
+    void rememberSpace();
     void separateSpaceResult();
     RankedFiles spaceFiles;
     int spaceGroup=-1, threshold=0;
@@ -926,7 +941,8 @@ struct Window {
     wstring diffSummary(int index) const;
     void openDiffPage(int page);
     void pasteLarge(int side,wstring value);
-    void loadDiff(int side,const wstring& value);
+    bool prepareDiff();
+    void loadDiff(int side,const wstring& value,const TextComparison::File* file=nullptr);
     void jsonView(bool formatted);
     void exportDiff();
     void refreshReport();

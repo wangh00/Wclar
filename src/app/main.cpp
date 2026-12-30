@@ -282,9 +282,6 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     if ((msg==WM_ACTIVATE && LOWORD(w)!=WA_INACTIVE) || msg==WM_CLOSE) claimWriter();
-    if (msg==WM_CLOSE && window && updates.onExit && updates.ready && !updates.busy &&
-        !window->transfer && !window->shellWorkers && lastWindow() && updates.notify())
-        updates.install(*window,false);
     if (window) return window->message(msg, w, l);
     return DefWindowProcW(hwnd, msg, w, l);
 }

@@ -1,5 +1,6 @@
 #include "glass.h"
 #include "menu.h"
+#include "app/update.h"
 #include "filesystem/watch.h"
 #include "filesystem/remote.h"
 #include <windowsx.h>
@@ -298,9 +299,11 @@ Window::~Window() {
     if (frameWait) UnregisterWaitEx(frameWait,INVALID_HANDLE_VALUE);
     if (frameTimer) CloseHandle(frameTimer);
     clearListFrame();
+    if (diffDraft) diffDraft->cancelled=true;
     releaseReport();
     for (auto& p : panes) {
         if (p.gridImages) ImageList_Destroy(p.gridImages);
+        p.cancelFilter();
         if (p.sizing) p.sizing->cancelled=true;
         if (p.scan) p.scan->cancel();
         p.stopIndex();
@@ -2388,6 +2391,11 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             }
             if (!p.failed && !p.loading)
                 SetWindowTextW(p.empty,!p.current().filter.empty() || p.current().recursive ? tr(Text::NoMatch) : tr(Text::EmptyFolder));
+            if (!p.loading && !p.current().searching() && !p.current().filter.empty() && p.order.size()>=16384) {
+                p.cancelFilter();
+                p.pendingFilter=std::make_shared<Pane::NameFilter>();
+                if (SetTimer(hwnd,112+side,45,nullptr)) return 0;
+            }
             p.rebuild(true);
             scheduleSizes(side);
             refreshSelection();
@@ -2396,6 +2404,18 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_NOTIFY: return notify(reinterpret_cast<NMHDR*>(l));
+    case FilterReady: {
+        auto& p=panes[w];
+        const auto job=p.pendingFilter;
+        if (!job || !job->ready) return 0;
+        p.remember();
+        p.current().top.clear();
+        p.rebuild(true,&job->matches);
+        scheduleSizes(int(w));
+        refreshSelection();
+        if (preview) schedulePreview();
+        return 0;
+    }
     case DirectoryReady:
         if (panes[w].scan) {
             auto& p=panes[w];
@@ -2566,6 +2586,10 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
     case AnimationFrame:
         tick();
         return 0;
+    case DiffReady:
+        if (tool!=Tool::TextDiff || w!=reinterpret_cast<WPARAM>(report.get())) return 0;
+        w=30;
+        [[fallthrough]];
     case WM_TIMER:
         if (w==35) {
             KillTimer(hwnd,w);
@@ -2583,6 +2607,29 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w==102) {trimImages(false);return 0;}
+        if (w==112 || w==113) {
+            KillTimer(hwnd,w);
+            const int side=int(w)-112;
+            auto& p=panes[side];
+            const auto job=p.pendingFilter;
+            if (!job) return 0;
+            const auto& tab=p.current();
+            const bool narrow=!p.grouped() && tab.filters.empty() && !p.appliedFilter.empty() &&
+                tab.filter.starts_with(p.appliedFilter) && !wcspbrk(tab.filter.c_str(),L"*?");
+            job->matches=narrow?p.visible:p.order;
+            // The scan owns the names. Only the UI thread changes the order and folder sizes.
+            std::thread([job,owner=p.scan,pattern=tab.filter,window=hwnd,side] {
+                size_t count=0;
+                for (const auto row:job->matches) {
+                    if (job->cancelled) return;
+                    if (matchesName(row->name,pattern)) job->matches[count++]=row;
+                }
+                job->matches.resize(count);
+                job->ready=true;
+                PostMessageW(window,FilterReady,side,0);
+            }).detach();
+            return 0;
+        }
         if (w==106 || w==107) {
             KillTimer(hwnd,w);
             const auto side=int(w)-106;
@@ -2854,7 +2901,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         }
         if (w==30) {
             if (!scanning) return 0;
-            if (diffDirty) {
+            if (tool==Tool::TextDiff && diffDirty) {
                 if (report->ready) {
                     KillTimer(hwnd,30);
                     scanning=false;
@@ -2867,6 +2914,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
                 return 0;
             }
             if (report->ready) {
+                if (tool==Tool::TextDiff && !report->cancelled && !prepareDiff()) return 0;
                 KillTimer(hwnd,30);
                 scanning=false;
                 displayRows();
@@ -2918,6 +2966,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             MessageBoxW(hwnd,tr(Text::Busy),L"Wclar",MB_OK);
             return 0;
         }
+        if (!closing && !discardDiff()) return 0;
         if (shellWorkers) {
             closing=true;
             popupMenu.reset();
@@ -2925,6 +2974,8 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             ShowWindow(hwnd,SW_HIDE);
             return 0;
         }
+        if (updates.onExit && updates.ready && !updates.busy && lastWindow() && updates.notify())
+            updates.install(*this,false);
         break;
     }
     return DefWindowProcW(hwnd,msg,w,l);

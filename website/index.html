@@ -264,7 +264,7 @@
           <summary data-en="Disk space and file actions">磁盘空间与文件操作</summary>
           <details>
             <summary data-en="How do I find out what's taking up space?">怎么找出占用空间的文件夹？</summary>
-            <p data-en="Open a folder and choose Disk usage. One scan shows folders, the 200 largest files, file types and items to review. Review never deletes files automatically. Select the skipped count for paths and reasons, or retry unreadable folders. Press F5 for a fresh scan.">进入目录后点击「空间分析」。一次扫描即可查看目录占用、最大的 200 个文件、文件类型和清理建议。建议只供检查，不会自动删除文件。点击跳过的项目可查看路径和原因，也可重试无法读取的目录。按 F5 重新扫描。</p>
+            <p data-en="Disk usage in the sidebar opens your Windows profile folder. Choose another folder there, or right-click a drive in This PC and select Disk usage to scan that drive. One scan shows folders, the 200 largest files, file types and items to review. Review never deletes files automatically. Select the skipped count for paths and reasons, or retry unreadable folders. Press F5 to refresh the folder and its subfolders.">从侧栏打开「空间分析」，默认扫描当前用户目录。可在分析页选择其他目录，或在「此电脑」中右键点击盘符，选择「空间分析」扫描该盘。一次扫描即可查看目录占用、最大的 200 个文件、文件类型和清理建议。建议只供检查，不会自动删除文件。点击跳过的项目可查看路径和原因，也可重试无法读取的目录。按 F5 重新扫描当前目录及其子目录。</p>
           </details>
           <details>
             <summary data-en="Why are some folder sizes blank?">为什么有些文件夹大小是空白的？</summary>
@@ -274,6 +274,10 @@
             <summary data-en="Will Wclar scan the same folders again?">再次打开目录，还要重新计算大小吗？</summary>
             <p data-en="On local NTFS drives with a readable change journal, Wclar checks for changes even after a restart. If you add a file to one subfolder, Wclar can update that branch and the parent total while reusing the other subfolders.">在可读取变更日志的本地 NTFS 盘上，重启后也能核对哪些目录变过。例如只在一个子目录里新增了文件，程序可以只更新这个分支和上级目录的合计，沿用其他子目录的大小。</p>
             <p data-en="Both panes and other windows in the same process share results. Even if you leave mid-scan, completed branches are saved. The folder size database uses up to 32 MiB. Clear it in Settings → Folder sizes.">双栏和同一进程的多个窗口共用结果。扫描中途离开，已算好的分支也会保留。文件夹大小数据库最多占用 32 MiB，可在「设置 → 文件夹大小」中清空。</p>
+          </details>
+          <details>
+            <summary data-en="Can I switch tools and keep my edits in Text diff?">切换到其他工具后，文本对比里的修改还在吗？</summary>
+            <p data-en="Yes, Wclar keeps unsaved edits in memory while the window stays open. Return to Text diff in the same window to resume at the same position with your undo history. Save a copy before closing the window.">在同一窗口返回「文本对比」，可以接着编辑，光标、滚动位置和撤销记录都会保留。草稿只保存在内存中，关闭窗口前请先另存。</p>
           </details>
           <details>
             <summary data-en="Can I extract just one file from an archive?">怎么只解压压缩包里的一个文件？</summary>

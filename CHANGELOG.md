@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.1.1
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.1/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Keep unsaved text edits when switching tools.** Return to Text diff in the same window to resume with your cursor, scroll position and undo history intact. Wclar asks before discarding edits when you close the window.
+- **Filter large folders while you type.** Wclar matches file names in the background and cancels outdated searches as you change the filter.
+- **Review large comparisons more smoothly.** Large documents load in the background. Each pane highlights dense changes around its own visible lines, even when you scroll the panes independently.
+- **Open Disk usage at your Windows profile folder.** Browsing a drive no longer changes the sidebar default. To scan a specific drive, right-click it in This PC and choose Disk usage.
+- **Refresh disk usage results with F5.** A new scan replaces stale results for subfolders. Wclar limits the memory used by scan history.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **切换工具时保留文本对比草稿**。在同一窗口返回「文本对比」，可继续编辑，光标、滚动位置和撤销记录都会保留。关闭窗口前，程序会询问是否放弃未保存的修改。
+- **大目录筛选更流畅**。文件名匹配在后台进行，继续输入时会取消过期的筛选任务。
+- **减少大文本对比时的卡顿**。大文档在后台载入。差异密集时，两栏分别按可见范围高亮，独立滚动也更流畅。
+- **从侧栏打开「空间分析」默认查看当前用户目录**。浏览其他盘符不会改变默认路径。要分析指定磁盘，可在「此电脑」中右键点击盘符，选择「空间分析」。
+- **修复刷新后子目录仍显示旧占用的问题**。按 F5 重新扫描会更新相关子目录的结果，同时限制扫描历史占用的内存。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.1.0
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.0/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

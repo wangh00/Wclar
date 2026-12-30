@@ -213,6 +213,7 @@ struct Analysis {
     vector<Bytes> spaceEnds;
     std::atomic_bool ordering=false;
     bool superseded=false;
+    size_t historyBytes=0;
     void orderSpace();
     SkipDetails details;
     size_t links=0;

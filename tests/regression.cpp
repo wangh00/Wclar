@@ -325,7 +325,7 @@ static bool spaceMap(HWND parent,const Path& base) {
     CHECK(view.spaceFiles.size()==1 && view.spaceFiles.front()->size==0);
     peer.releaseReport();
     view.pane().tabs.emplace_back(base);
-    view.places.push_back({Text::Home,L"",base});
+    view.places.push_back({Text::Home,L"",root});
     const auto completed=view.report;
     view.showTool(Tool::Computer);
     CHECK(Window::spaceWindows.empty());
@@ -336,6 +336,20 @@ static bool spaceMap(HWND parent,const Path& base) {
     view.showTool(Tool::Space,base);
     CHECK(view.report->root==base && view.cachedSpace && !view.scanning);
     CHECK(view.rowIndex.size()==10002 && view.report->scannedAt.wYear==2001);
+    view.showTool(Tool::Computer);
+    view.showTool(Tool::Space);
+    CHECK(view.report==completed && view.report->root==root);
+    view.showTool(Tool::Computer);
+    view.pane().list=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_OWNERDATA,0,0,460,440,
+                                   parent,reinterpret_cast<HMENU>(200),nullptr,nullptr);
+    CHECK(view.pane().list);
+    view.tool=Tool::Browse;
+    view.tab().setPath(base.root_path());
+    view.toolCommand(ShowTool,int(Tool::Space));
+    CHECK(view.report==completed && view.report->root==root && view.cachedSpace);
+    CHECK(view.tab().path==base.root_path());
+    DestroyWindow(view.pane().list);
+    view.pane().list=nullptr;
     const auto waitForScan=[&] {
         const auto end=GetTickCount64()+5000;
         while (view.scanning && GetTickCount64()<end) {
@@ -363,7 +377,7 @@ static bool spaceMap(HWND parent,const Path& base) {
     view.toolCommand(ScanAgain,0);
     CHECK(view.scanning && waitForScan() && view.report->total==7);
     view.changeSpaceRoot(child->root);
-    CHECK(view.cachedSpace && view.report==child && view.report->total==1);
+    CHECK(view.cachedSpace && view.report!=child && view.report->total==7);
     view.toolCommand(ScanAgain,0);
     CHECK(view.scanning && waitForScan() && view.report->total==7 && view.report!=child);
     view.changeSpaceRoot(root);
@@ -700,6 +714,49 @@ static bool firstDirectory(const Path& base) {
     pane.consume();
     CHECK(!pane.loading && !pane.failed && pane.visible.size()==2 && ListView_GetItemCount(pane.list)==2);
     CHECK(pane.visible.front()->path()==root/L"a.txt" && pane.visible.back()->path()==root/L"z.txt");
+
+    const auto folder=std::make_shared<const Path>(root);
+    auto& rows=pane.scan->storage.emplace_back();
+    for (int i=0;i<20000;++i) rows.emplace_back(to_wstring(i)+L".txt",folder,FILETIME{},0,FILE_ATTRIBUTE_NORMAL);
+    for (const auto& row:rows) pane.order.push_back(&row);
+    pane.rebuild(false);
+    const auto filter=[&](LPCWSTR pattern) {
+        SetWindowTextW(pane.filter,pattern);
+        view.message(WM_COMMAND,MAKEWPARAM(220,EN_CHANGE),LPARAM(pane.filter));
+        view.message(WM_TIMER,112,0);
+    };
+    filter(L"*1*");
+    const auto old=pane.pendingFilter;
+    filter(L"19999");
+    CHECK(old && old->cancelled && pane.pendingFilter);
+    const auto until=GetTickCount64()+5000;
+    while (!pane.pendingFilter->ready && GetTickCount64()<until) Sleep(1);
+    view.message(FilterReady,0,0);
+    CHECK(!pane.pendingFilter && pane.visible.size()==1 && pane.visible.front()->name==L"19999.txt");
+    filter(L"");
+    CHECK(pane.visible.size()==pane.order.size());
+
+    view.showTool(Tool::TextDiff);
+    const auto route=[](HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data)->LRESULT {
+        if (msg==WM_COMMAND || msg==WM_NOTIFY) return reinterpret_cast<Window*>(data)->message(msg,w,l);
+        return DefSubclassProc(hwnd,msg,w,l);
+    };
+    CHECK(SetWindowSubclass(view.hwnd,route,1,DWORD_PTR(&view)));
+    const auto edit=view.diffEdit[0];
+    SendMessageW(edit,SCI_REPLACESEL,0,LPARAM("draft"));
+    view.compareEdits();
+    const auto finish=GetTickCount64()+5000;
+    while (!view.report->ready && GetTickCount64()<finish) Sleep(1);
+    view.message(WM_TIMER,30,0);
+    CHECK(!view.scanning && !view.diffDirty && view.diffView.unsaved==1);
+    view.showTool(Tool::Computer);
+    CHECK(view.diffDraft && !view.report);
+    view.showTool(Tool::TextDiff);
+    CHECK(view.diffEdit[0]==edit && controlText(edit)==L"draft");
+    CHECK(SendMessageW(edit,SCI_GETSELECTIONSTART,0,0)==5);
+    SendMessageW(edit,SCI_UNDO,0,0);
+    CHECK(!view.diffView.unsaved && controlText(edit).empty());
+    RemoveWindowSubclass(view.hwnd,route,1);
     DestroyWindow(view.hwnd);
     fs::remove_all(root);
     return true;

@@ -28,6 +28,7 @@
   "DiffChunk": "整个差异块",
   "DiffEvery": "全部差异",
   "DiffSaveAs": "另存为…",
+  "DiffDiscard": "文本对比有未保存的修改。要放弃这些修改吗？",
   "DiffSaveLeft": "左侧另存为",
   "DiffSaveRight": "右侧另存为",
   "DiffGo": "跳转到行、行:列或 @字节偏移",

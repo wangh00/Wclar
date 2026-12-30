@@ -1,5 +1,6 @@
 #include "glass.h"
 #include "menu.h"
+#include "filesystem/watch.h"
 #include <objidl.h>
 #include <gdiplus.h>
 #include <cmath>
@@ -59,6 +60,33 @@ void usageBar(HDC dc,RECT rect,double part,COLORREF color) {
     graphics.DrawLine(&track,start,y,start+length,y);
     if (part>0) graphics.DrawLine(&fillBar,start,y,start+length*float(part),y);
 }
+}
+
+void Window::rememberSpace() {
+    constexpr size_t budget=16*1024*1024;
+    const auto& job=*report;
+    size_t bytes=sizeof(Analysis)+job.rows.capacity()*sizeof(ToolRow)+
+        job.spaceOrder.capacity()*sizeof(size_t)+job.spaceEnds.capacity()*sizeof(Bytes);
+    if (bytes>budget) return;
+    for (const auto& row:job.rows) bytes+=row.path.native().capacity()*sizeof(wchar_t);
+    for (const auto& item:job.details.items)
+        bytes+=sizeof(SkippedPath)+sizeof(item)+item->path.native().capacity()*sizeof(wchar_t);
+    const auto rankedBytes=[](const SpaceGroup& group) {
+        size_t size=group.ranked.capacity()*sizeof(RankedFiles::value_type);
+        for (const auto& file:group.ranked) size+=sizeof(SpaceFile)+file->path.native().capacity()*sizeof(wchar_t);
+        return size;
+    };
+    bytes+=rankedBytes(job.stats.all);
+    for (const auto& group:job.stats.groups) bytes+=rankedBytes(group);
+    if (bytes>budget) return;
+    report->historyBytes=bytes;
+    spaceHistory.push_front(report);
+    for (auto it=spaceHistory.begin()+1;it!=spaceHistory.end();++it) {
+        bytes+=(*it)->historyBytes;
+        if (bytes<=budget && it-spaceHistory.begin()<24) continue;
+        spaceHistory.erase(it,spaceHistory.end());
+        break;
+    }
 }
 
 void Window::updateSpace() {
@@ -123,14 +151,13 @@ void Window::updateSpace() {
         const bool successful=!job.cancelled && job.issue.empty();
         if (successful) GetLocalTime(&job.scannedAt);
         if (successful && !job.superseded) {
-            const auto sameRoot=[&](const auto& old){return old->matchesSpace(job.root,job.hidden);};
-            std::erase_if(spaceHistory,sameRoot);
-            std::erase_if(spacePrefetch,sameRoot);
-            spaceHistory.push_front(report);
+            const auto refreshed=[&](const auto& old) {
+                return old->hidden==job.hidden && under(old->root,job.root);
+            };
+            std::erase_if(spaceHistory,refreshed);
+            std::erase_if(spacePrefetch,refreshed);
+            rememberSpace();
             for (auto& child:job.children) {
-                const auto matches=[&](const auto& old){return old->matchesSpace(child->root,child->hidden);};
-                if (std::ranges::any_of(spaceHistory,matches)) continue;
-                std::erase_if(spacePrefetch,matches);
                 child->scannedAt=job.scannedAt;
                 spacePrefetch.push_front(std::move(child));
             }
@@ -217,6 +244,7 @@ void Window::separateSpaceResult() {
     copy->free=report->free;
     copy->scannedAt=report->scannedAt;
     copy->superseded=report->superseded;
+    copy->historyBytes=report->historyBytes;
     copy->ready=!scanning;
     if (!scanning) std::replace(spaceHistory.begin(),spaceHistory.end(),report,copy);
     report=std::move(copy);
@@ -255,11 +283,17 @@ void Window::applySpaceRetry(const Analysis& retry,const vector<size_t>& indices
     job.stats.merge(batch.stats);
     job.total=job.stats.all.bytes;
     job.orderSpace();
-    std::erase_if(spacePrefetch,[&](const auto& snapshot) {
-        if (PathIsPrefixW(snapshot->root.c_str(),job.root.c_str())) return true;
+    const auto retried=[&](const auto& snapshot) {
+        if (snapshot->hidden!=job.hidden) return false;
         const auto relative=snapshot->root.lexically_relative(job.root);
         return !relative.empty() && affected.contains(job.root / *relative.begin());
+    };
+    std::erase_if(spacePrefetch,[&](const auto& snapshot) {
+        return under(job.root,snapshot->root) || retried(snapshot);
     });
+    const bool cached=std::erase(spaceHistory,report)!=0;
+    std::erase_if(spaceHistory,retried);
+    if (cached) rememberSpace();
     displaySpace(false);
     refreshReport();
 }

@@ -28,6 +28,7 @@
   "DiffChunk": "Current block",
   "DiffEvery": "All changes",
   "DiffSaveAs": "Save as…",
+  "DiffDiscard": "Discard unsaved changes in Text Compare?",
   "DiffSaveLeft": "Save left as",
   "DiffSaveRight": "Save right as",
   "DiffGo": "Go to line, line:column or @byte offset",
