@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.4
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.4/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **Smoother transitions when opening a drive from This PC.** The sidebar, address bar and file list now move together. If drawing the first frame takes longer, the animation continues from where it left off without a sudden jump.
+- **Less unnecessary drawing.** Wclar skips unchanged toolbar buttons and glass effects while the sidebar expands.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **减少从「此电脑」首次打开磁盘时的画面跳动**。侧栏展开、地址栏过渡和文件列表滑入保持协调。即使第一帧绘制较慢，文件显示后动画也会从当前位置继续，减少突然前跳的情况。
+- **减少重复绘制**。侧栏展开时，程序会跳过无需更新的工具栏按钮和玻璃效果。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.1.3
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.3/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

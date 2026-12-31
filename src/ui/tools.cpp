@@ -150,7 +150,10 @@ void Window::showTool(Tool next,Path left,Path right) {
         if (left.empty()) left=places.front().path;
         if (isRemote(left)) return showError(hwnd,tr(Text::RemoteUnsupported));
     }
-    if (tool==Tool::Computer && next==Tool::Browse) {
+    const bool fromComputer=tool==Tool::Computer && next==Tool::Browse;
+    firstBrowsePaint=fromComputer && animate;
+    navigationTick=firstBrowsePaint?animationTime():0;
+    if (fromComputer) {
         KillTimer(hwnd,35);
         if (launchMotion.duration) finishLaunch(true);
         pressMotion={};

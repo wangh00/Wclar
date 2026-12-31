@@ -804,7 +804,8 @@ struct Window {
     void setMotion();
     void switchPane(int side);
     Transition previewMotion, taskMotion, treeMotion, pathMotion, launchMotion;
-    bool firstFrame=true;
+    bool firstFrame=true, firstBrowsePaint=false;
+    double navigationTick=0;
     BYTE launchOpacity=0;
     POINT launchPosition{};
     void finishLaunch(bool navigating=false);
@@ -814,6 +815,7 @@ struct Window {
     void finishFold();
     float previewPart=0, taskPart=0, previewFrom=0, taskFrom=0;
     POINT pointer{-1000,-1000};
+    HDC paintTarget{};
     RGBQUAD* surface{};
     int stride=0;
     RECT bounds{};

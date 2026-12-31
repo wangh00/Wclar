@@ -328,6 +328,8 @@ void Window::glass(HDC dc,RECT rect,Material style,float opacity,int cornerRadiu
     const int margin=px(6);
     InflateRect(&region,margin,margin);
     if (!IntersectRect(&region,&region,&bounds)) return;
+    // 左栏与路径栏同时更新时，矩形包围盒内还包含未变化的工具栏。
+    if (paintTarget && !RectVisible(paintTarget,&region)) return;
     if (card) {
         RECT visible;
         GetClipBox(dc,&visible);
@@ -584,6 +586,7 @@ void Window::button(HDC dc,RECT r,Command cmd,int side,int index,const wstring& 
         fill(dc,{r.left,y-px(2),r.right,y},accent);
     }
     if (r.right<=bounds.left || r.left>=bounds.right || r.bottom<=bounds.top || r.top>=bounds.bottom) return;
+    if (paintTarget && !RectVisible(paintTarget,&r)) return;
     const bool primary=cmd==NewMenu;
     const float pulse=pressMotion.duration && EqualRect(&r,&pressBox)?
         std::sin(3.141593f*pressMotion.value):0.f;
@@ -1198,10 +1201,15 @@ void Window::tick() {
     const auto now=animationTime();
     bool running=false;
     const bool resizing=taskMotion.duration || previewMotion.duration;
+    const double maxStep=frameWait?framePeriod*1.25:20;
     for (auto motion:{&launchMotion,&tabMotion,&sideMotion,&hoverMotion,&focusMotion,&graphMotion,&spaceMotion,&spaceHover,&spaceNumber,&reveal,&pressMotion,&filterMotion,&taskMotion,&previewMotion,&treeMotion,&pathMotion,
                       &rowMotion,&scrollMotion,&wheelMotion,&tabSizeMotion,&dragMotion,&paneMotion,&imageMotion}) {
         if (!motion->duration) continue;
         const float previous=motion->value;
+        if (navigationTick && (motion==&treeMotion || motion==&pathMotion || motion==&reveal)) {
+            const double elapsed=now-std::max(navigationTick,motion->start);
+            motion->start+=std::max(0.,elapsed-maxStep);
+        }
         const float t=float((now-motion->start)/motion->duration);
         const bool spring=motion==&tabMotion || motion==&sideMotion || motion==&filterMotion || motion==&launchMotion;
         if (!animate || t>=1) *motion={};
@@ -1357,6 +1365,11 @@ void Window::tick() {
         }
         const RECT header{sidebar.right,0,content.right,tool==Tool::Space?reportY:px(198)};
         InvalidateRect(hwnd,&header,FALSE);
+    }
+    if (navigationTick) {
+        const bool pending=pane().entering || treeMotion.duration || pathMotion.duration || reveal.duration;
+        navigationTick=animate && pending?now:0;
+        if (!navigationTick) firstBrowsePaint=false;
     }
     if (resizing && tool==Tool::Browse) layout(Layout::Animation);
     ticking=running;

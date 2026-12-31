@@ -1959,7 +1959,9 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
             IntersectRect(&bounds,&r,&dirty);
         }
         const auto canvas=paintBuffer?buffer:dc;
+        paintTarget=navigationTick && !firstBrowsePaint?dc:nullptr;
         paint(canvas);
+        paintTarget=nullptr;
         if (!fullscreen && !IsZoomed(hwnd)) glass(canvas,r,Material::Frame);
         if (paintBuffer) EndBufferedPaint(paintBuffer,TRUE);
         surface=nullptr;
@@ -1972,6 +1974,14 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
                 UpdateWindow(entering.filter);
             }
             if (!listFirst) UpdateWindow(enteringList);
+        }
+        if (firstBrowsePaint || (navigationTick && firstListFrame && reveal.value==0)) {
+            firstBrowsePaint=false;
+            // 保留已显示的进度，首帧绘制时间不计入下一帧的位移。
+            const double painted=animationTime();
+            for (auto motion:{&treeMotion,&pathMotion,&reveal})
+                if (motion->duration) motion->start+=painted-std::max(navigationTick,motion->start);
+            navigationTick=painted;
         }
         if (tool==Tool::Browse && (previewMotion.duration || taskMotion.duration)) {
             for (int i=0;i<=int(dual);++i)

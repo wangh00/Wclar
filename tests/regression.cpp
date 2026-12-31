@@ -726,6 +726,20 @@ static bool firstDirectory(const Path& base) {
     std::ofstream(root/L"z.txt")<<"z";
     std::ofstream(root/L"a.txt")<<"a";
     view.tool=Tool::Browse;
+    view.animate=true;
+    view.enteringList=pane.list;
+    view.navigationTick=animationTime()-100;
+    view.treeMotion={view.navigationTick,300,0};
+    view.pathMotion={view.navigationTick,235,0};
+    view.reveal=view.pathMotion;
+    view.tick();
+    CHECK(view.treeMotion.value>0 && view.treeMotion.value<.20f);
+    CHECK(view.reveal.value==view.pathMotion.value && view.reveal.value<.25f);
+    view.animate=false;
+    view.tick();
+    CHECK(!view.navigationTick && !view.ticking && !view.firstBrowsePaint);
+    view.endListMotion();
+
     view.tab().setPath(root);
     pane.loading=true;
     pane.scan=std::make_shared<Scan>();
