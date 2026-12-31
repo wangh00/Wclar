@@ -691,6 +691,8 @@ struct Window {
         void restore(unsigned flags);
     } diffSettings;
     struct : DiffSettings {
+        int styleDpi=0;
+        bool styleNight=false;
         unsigned unsaved=0;
         bool comparing=false;
         std::shared_ptr<struct DiffLoad> load;
@@ -726,6 +728,8 @@ struct Window {
     size_t displayedScanned=0,displayedChecked=0;
     inline static std::deque<std::shared_ptr<Analysis>> spaceHistory,spacePrefetch;
     inline static vector<Window*> spaceWindows;
+    inline static std::shared_ptr<Analysis> warmSpace;
+    std::shared_ptr<Analysis> startProfile(bool background,bool force);
     HWND skippedDialog{};
     void releaseReport();
     void rememberSpace();
@@ -788,7 +792,7 @@ struct Window {
     ULONGLONG scanStarted=0,scanSeconds=0;
     wstring tip;
     Transition tabMotion, hoverMotion, sideMotion, reveal, graphMotion, focusMotion, pressMotion, filterMotion;
-    Transition rowMotion,scrollMotion,wheelMotion,tabSizeMotion,dragMotion,paneMotion,imageMotion;
+    Transition rowMotion,scrollMotion,wheelMotion,tabSizeMotion,dragMotion,paneMotion,splitMotion,imageMotion;
     int scrollFrom=0,scrollTo=0,wheelDistance=0;
     float wheelRemainder=0;
     int wheelFirst=0,wheelEnd=0,wheelRowHeight=0,wheelRowTop=0;

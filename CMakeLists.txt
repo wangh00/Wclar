@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Wclar VERSION 1.1.4 LANGUAGES C CXX RC)
+project(Wclar VERSION 1.1.5 LANGUAGES C CXX RC)
 include(resources/locales/catalog.cmake)
 include(FetchContent)
 function(remote_libraries)
@@ -78,6 +78,7 @@ set(speed_sources
     src/ui/icons.cpp
     src/ui/views.cpp
     src/operations/analysis.cpp
+    src/operations/space_cache.cpp
     src/operations/text_diff.cpp
     src/operations/json_diff.cpp
     src/operations/folder_sizes.cpp

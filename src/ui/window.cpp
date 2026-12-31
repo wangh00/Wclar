@@ -174,7 +174,10 @@ void Window::create(const Path& initial,const Tab* detached) {
     for (int i=0;i<int(std::size(taskHeaders));++i)
         column(log,i,tr(taskHeaders[i]),px(i?400:140));
     liveWindows.push_back(this);
-    if (liveWindows.size()==1) refreshDrives();
+    if (liveWindows.size()==1) {
+        refreshDrives();
+        if (cacheWriter) SetTimer(hwnd,114,4500,nullptr);
+    }
     setFonts();
     applyTheme(theme);
     registerDrops();
@@ -366,6 +369,9 @@ void Window::layout(Layout reason) {
     if (animationFrame && transitioning && right==content.right && end==content.bottom &&
         (previewMotion.duration || (IsWindowVisible(pane().address) && IsWindowVisible(pane().filter)))) return;
     const bool sameSidebar=left==sidebar.right;
+    const int oldBottom=content.bottom;
+    const bool taskFrame=animationFrame && taskMotion.duration && !preview && !previewMotion.duration &&
+        sameSidebar && right==content.right && IsWindowVisible(pane().address) && IsWindowVisible(pane().filter);
     auto changes=BeginDeferWindowPos(12);
     const auto move=[&](HWND child,int x,int y,int w,int h,UINT visibility=0) {
         if (preparing) visibility=0;
@@ -376,11 +382,12 @@ void Window::layout(Layout reason) {
         if (visibility && bool(GetWindowLongPtrW(child,GWL_STYLE)&WS_VISIBLE)==(visibility==SWP_SHOWWINDOW))
             visibility=0;
         if (!visibility && EqualRect(&previous,&next)) return;
+        const bool heightOnly=taskFrame && previous.top==y && previous.left==x && previous.right==next.right;
         changes=DeferWindowPos(changes,child,nullptr,x,y,w,h,
-            SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS|SWP_NOREDRAW|visibility);
+            SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|(heightOnly?0:SWP_NOCOPYBITS)|visibility);
     };
     if (!preparing) {
-        ShowWindow(results,SW_HIDE);
+        if (!animationFrame) ShowWindow(results,SW_HIDE);
         sidebar = {0,0,left,height};
         if (!left && sidebarFocus) focus(active);
         content = {left,px(56),right,end};
@@ -389,22 +396,24 @@ void Window::layout(Layout reason) {
         if (logHeight>0) {
             move(log,left,end+taskHeader,width-left,logHeight);
             const int columnWidth=(width-left-px(160))/2;
-            if (ListView_GetColumnWidth(log,1)!=columnWidth) {
+            if ((!taskFrame || !IsWindowVisible(log)) && ListView_GetColumnWidth(log,1)!=columnWidth) {
                 ListView_SetColumnWidth(log,1,columnWidth);
                 ListView_SetColumnWidth(log,2,columnWidth);
             }
         }
-        ShowWindow(log,logHeight>0?SW_SHOWNA:SW_HIDE);
+        if (bool(GetWindowLongW(log,GWL_STYLE)&WS_VISIBLE)!=(logHeight>0))
+            ShowWindow(log,logHeight>0?SW_SHOWNA:SW_HIDE);
         if (preview) move(mediaHost,right+px(14),px(170),previewSize-px(28),end-px(228));
         if (preview) move(previewText, right+px(16),px(170),previewSize-px(24),end-px(infoPane?186:220));
-        if (!preview) ShowWindow(previewText, SW_HIDE);
+        if (!preview && !animationFrame) ShowWindow(previewText, SW_HIDE);
     }
+    bool redrawList[2]{};
     const int minPane = std::min(px(308),(right-left)/2);
     const int center = std::clamp(left+(right-left)*split/100,left+minPane,right-minPane);
     for (int i = 0; i < 2; ++i) {
         auto& p = panes[i];
         if (i && !dual) {
-            if (preparing) break;
+            if (preparing || animationFrame) break;
             for (auto child:{p.list,p.address,p.filter,p.empty}) ShowWindow(child,SW_HIDE);
             continue;
         }
@@ -412,6 +421,12 @@ void Window::layout(Layout reason) {
         const int edge = !i && dual ? center - px(2) : right;
         const int span = edge-x;
         p.area = {x,px(56),edge,end};
+        if (taskFrame) {
+            redrawList[i]=p.gridSide || (GetWindowLongW(p.list,GWL_STYLE)&(WS_VSCROLL|WS_HSCROLL));
+            const int listY=p.filterBox.bottom+px(p.searchBar?48:12);
+            move(p.list,x+px(8),listY,span-px(16),end-listY);
+            continue;
+        }
         const bool narrow = span < px(535) || p.current().fast;
         const int filterWidth = std::clamp(span/4,px(100),px(240));
         const int nav = px(span < px(535) ? 93 : 153);
@@ -453,7 +468,8 @@ void Window::layout(Layout reason) {
             p.columns[0]=t.widths[0]?px(t.widths[0]):std::max(px(132),available-extra);
             for (int j=0;j<columnCount;++j) {
                 if (!previous[j] && !p.columns[j]) continue;
-                if (ListView_GetColumnWidth(p.list,j)==p.columns[j]) continue;
+                if (animationFrame && previous[j]==p.columns[j]) continue;
+                if (!animationFrame && ListView_GetColumnWidth(p.list,j)==p.columns[j]) continue;
                 if (!paused && IsWindowVisible(p.list)) {
                     SendMessageW(p.list,WM_SETREDRAW,FALSE,0);
                     paused=true;
@@ -466,6 +482,17 @@ void Window::layout(Layout reason) {
     }
     EndDeferWindowPos(changes);
     if (preparing) return;
+    if (taskFrame) {
+        // 任务栏只改变列表高度。滚动条或网格可能随高度变化而重排。
+        for (int i=0;i<=int(dual);++i) {
+            const auto& p=panes[i];
+            if (redrawList[i] || (GetWindowLongW(p.list,GWL_STYLE)&(WS_VSCROLL|WS_HSCROLL)))
+                RedrawWindow(p.list,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME);
+        }
+        const RECT dirty{left,std::min(oldBottom,end)-px(8),width,bottom};
+        RedrawWindow(hwnd,&dirty,nullptr,RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_FRAME);
+        return;
+    }
     if (reason==Layout::Filter && !transitioning) {
         const RECT dirty{content.left,px(100),content.right,content.bottom};
         RedrawWindow(hwnd,&dirty,nullptr,RDW_ALLCHILDREN|RDW_INVALIDATE|RDW_FRAME);
@@ -637,27 +664,28 @@ void Window::paint(HDC dc) {
         edit(More,L"\uE712",true);
         x+=px(8);
         const bool iconsOnly=span<px(860);
-        const int slot=px(tiny?31:iconsOnly?40:92);
-        const int previewSlot=iconsOnly?slot:px(114);
-        const int searchSpan=px(span<px(610)?36:134);
-        const int groupX=end-2*slot-previewSlot;
+        const int slot=px(tiny?31:iconsOnly?40:99);
+        const int groupX=end-3*slot;
+        const int available=groupX-px(8)-x;
+        const bool fullSearch=span>=px(610) && (!dual || available>=px(36)+px(8)+px(134));
+        const int searchSpan=px(fullSearch?134:36);
         const int searchX=groupX-px(8)-searchSpan;
-        if (dual && searchX-x>=px(152)) {
-            button(dc,{x,px(9),x+px(144),px(47)},CopyAcross,active,0,
-                active?L"\uE72B":L"\uE72A",tr(active?Text::FromRight:Text::FromLeft),false,has && !panes[1-active].snapshotOnly);
+        if (dual) {
+            const bool named=searchX-x>=px(144)+px(8);
+            button(dc,{x,px(9),x+px(named?144:36),px(47)},CopyAcross,active,0,
+                active?L"\uE72B":L"\uE72A",named?tr(active?Text::FromRight:Text::FromLeft):L"",false,has && !panes[1-active].snapshotOnly);
         }
         glass(dc,{searchX,px(9),searchX+searchSpan,px(47)},Material::Glass);
-        button(dc,{searchX,px(9),searchX+searchSpan,px(47)},Fast,active,0,L"\uE721",span<px(610)?L"":tr(Text::QuickSearch),tab().fast);
+        button(dc,{searchX,px(9),searchX+searchSpan,px(47)},Fast,active,0,L"\uE721",fullSearch?tr(Text::QuickSearch):L"",tab().fast);
         x=groupX;
         glass(dc,{x,px(9),end,px(47)},Material::Glass);
-        const auto mode=[&](Command cmd,LPCWSTR icon,LPCWSTR name,bool selected) {
-            const int size=cmd==Preview?previewSlot:slot;
-            button(dc,{x+px(2),px(10),x+size-px(2),px(46)},cmd,active,0,icon,iconsOnly?L"":name,selected);
-            x+=size;
+        const auto mode=[&](Command cmd,Text name,bool selected) {
+            button(dc,{x+px(2),px(10),x+slot-px(2),px(46)},cmd,active,0,L"",iconsOnly?L"":tr(name),selected);
+            x+=slot;
         };
-        mode(Dual,L"\uE89F",tr(Text::Split),dual);
-        mode(Preview,L"\uE8A1",tr(Text::Preview),preview);
-        mode(Tasks,L"\uE9D5",tr(Text::Tasks),tasks);
+        mode(Dual,Text::Split,dual);
+        mode(Preview,Text::Preview,preview);
+        mode(Tasks,Text::Tasks,tasks);
     }
     if (sidebar.right) drawSidebar(dc);
     drawFrame(dc,width);
@@ -766,6 +794,7 @@ void Window::paint(HDC dc) {
                 RECT box;
                 GetWindowRect(edit,&box);
                 MapWindowPoints(nullptr,hwnd,reinterpret_cast<POINT*>(&box),2);
+                if (!RectVisible(dc,&box)) continue;
                 const int saved=SaveDC(dc);
                 IntersectClipRect(dc,box.left,box.top,box.right,box.bottom);
                 SetViewportOrgEx(dc,box.left,box.top,nullptr);
@@ -842,7 +871,9 @@ void Window::paint(HDC dc) {
     }
     if (dual) {
         RECT bar{panes[0].area.right,content.top,panes[1].area.left,content.bottom};
-        fill(dc,{bar.left,std::max(bar.top,LONG(sheet+px(8))),bar.right,bar.bottom},line);
+        const int dividerTop=std::max(bar.top,LONG(sheet+px(8)));
+        const int inset=int((bar.bottom-dividerTop)*(1-splitMotion.value)*.5f);
+        fill(dc,{bar.left,dividerTop+inset,bar.right,bar.bottom-inset},line);
         if (drag==Splitter || PtInRect(&bar,pointer)) {
             const int y=(bar.top+bar.bottom)/2;
             fill(dc,{bar.left,y-px(24),bar.right,y+px(24)},selectionTint());
@@ -1174,6 +1205,7 @@ void Window::focus(int side) {
 }
 
 void Window::start(int side, bool rebuildIndex, std::shared_ptr<Scan> previousScan) {
+    ProfileScan::deferUntil=GetTickCount64()+1500;
     if (!previousScan && networkRequest && networkRequest->side==side) networkRequest.reset();
     auto& p = panes[side];
     auto& t = p.current();
@@ -1582,6 +1614,7 @@ void Window::selectTab(int index,bool created) {
 void Window::toggleDual() {
     resetTabInteraction();
     paired=false;
+    play(splitMotion,180);
     if (dual) {
         if (networkRequest && networkRequest->side==1) networkRequest.reset();
         panes[1].remember();
@@ -1877,6 +1910,11 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         sharing.reset();
         std::erase(liveWindows,this);
         if (liveWindows.empty()) {
+            if (warmSpace) {
+                warmSpace->cancelled=true;
+                warmSpace->profile->activate();
+                warmSpace.reset();
+            }
             spaceHistory.clear();
             spacePrefetch.clear();
         }
@@ -1983,7 +2021,7 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
                 if (motion->duration) motion->start+=painted-std::max(navigationTick,motion->start);
             navigationTick=painted;
         }
-        if (tool==Tool::Browse && (previewMotion.duration || taskMotion.duration)) {
+        if (tool==Tool::Browse && previewMotion.duration) {
             for (int i=0;i<=int(dual);++i)
                 RedrawWindow(panes[i].list,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
         }
@@ -2202,10 +2240,25 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         if (drag) {
             if (drag==DiffSplit) {
                 diffView.lastSplit=0;
-                diffView.split=std::clamp(int((pt.x-content.left-px(16))*100/(diffView.map.right-content.left-px(16))),25,75);
+                const int left=content.left+px(16);
+                const int next=std::clamp(int((pt.x-left)*100/(diffView.map.right-left)),25,75);
+                if (next==diffView.split) return 0;
+                diffView.split=next;
+                layoutDiff();
+                const RECT dirty{content.left,px(56),content.right,content.bottom};
+                InvalidateRect(hwnd,&dirty,FALSE);
+                return 0;
             }
-            if (drag==Splitter) split=std::clamp(int((pt.x-content.left)*100/(content.right-content.left)),35,65);
-            if (drag==PreviewSplitter) previewWidth=std::clamp(MulDiv(previewRect.right-pt.x,96,dpi),210,600);
+            if (drag==Splitter) {
+                const int next=std::clamp(int((pt.x-content.left)*100/(content.right-content.left)),35,65);
+                if (next==split) return 0;
+                split=next;
+            }
+            if (drag==PreviewSplitter) {
+                const int next=std::clamp(MulDiv(previewRect.right-pt.x,96,dpi),210,600);
+                if (next==previewWidth) return 0;
+                previewWidth=next;
+            }
             layout();
             return 0;
         }
@@ -2603,6 +2656,12 @@ LRESULT Window::message(UINT msg, WPARAM w, LPARAM l) {
         w=30;
         [[fallthrough]];
     case WM_TIMER:
+        if (w==114) {
+            if (GetTickCount64()<ProfileScan::deferUntil || launchMotion.duration || navigationTick || transfer) return 0;
+            KillTimer(hwnd,w);
+            if (tool==Tool::Computer || tool==Tool::Browse) warmSpace=startProfile(true,false);
+            return 0;
+        }
         if (w==35) {
             KillTimer(hwnd,w);
             // 启动首帧之后仅排布隐藏控件，不切换页面或启动目录扫描。

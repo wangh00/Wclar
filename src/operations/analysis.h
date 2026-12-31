@@ -179,7 +179,23 @@ struct DiffBook {
     int count() const { return int(starts.size())-1; }
 };
 
+struct ProfileScan {
+    Path file;
+    bool force=false;
+    std::atomic_bool background=false;
+    inline static std::atomic<ULONGLONG> deferUntil=0;
+    inline static std::atomic_uint activeScans=0;
+    std::atomic_size_t reused=0,completed=0,folders=0;
+    std::shared_ptr<struct Analysis> preview;
+    void activate() {
+        background=false;
+        background.notify_one();
+    }
+};
+
 struct Analysis {
+    std::shared_ptr<ProfileScan> profile;
+    bool provisional=false;
     std::shared_ptr<const DiffBook> book;
     int page=-1;
     bool previewLarge=false;

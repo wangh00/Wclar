@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.5
+
+**[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.5/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)
+
+### English
+
+- **See Disk usage results sooner.** Wclar can start scanning your user folder while idle. Opening Disk usage picks up that scan, reuses verified results for unchanged folders and checks folders that have changed.
+- **Keep the folder size cache smaller.** Wclar compacts existing records in the background and reclaims unused space in small batches. The database retains its 32 MiB limit.
+- **More accurate partial totals.** When a folder contains a junction or an offline file, its total still includes the ordinary files Wclar could read. Incomplete totals remain marked as partial.
+- **Better toolbar alignment.** The Dual pane, Preview and Tasks buttons keep their icons and labels aligned across window sizes and display scales.
+
+For a new installation, download only `Wclar.exe`. The identical `PaneScout.exe` keeps older installations up to date.
+
+### 中文说明
+
+- **更快查看空间分析结果**。空闲时，Wclar 可以提前扫描用户目录。打开空间分析后会接着扫描，复用经核实未变化的目录统计，重新检查有变化的目录。
+- **减少文件夹大小缓存占用**。后台自动压缩已有记录，分批回收空闲空间。数据库仍保留 32 MiB 的上限。
+- **修复部分文件夹大小漏算**。遇到目录联接点或离线文件时，仍会计入同一目录下可读取的普通文件，并将不完整的统计标记为部分结果。
+- **优化工具栏对齐**。「双栏」「预览」「任务」的图标和文字在不同窗口尺寸和显示缩放下保持对齐。
+
+首次下载只需选择 `Wclar.exe`。同一版本的 `PaneScout.exe` 内容完全相同，供旧版自动更新使用。
+
 ## v1.1.4
 
 **[Download / 下载 Wclar.exe · Windows x64](https://github.com/wangh00/Wclar/releases/download/v1.1.4/Wclar.exe)** · [Website / 官网](https://wclar.whyyzs.de/)

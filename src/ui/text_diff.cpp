@@ -250,8 +250,8 @@ void Window::positionDiff(int side,int top) {
     const int height=box.bottom-box.top-px(16);
     const int extra=std::max(0,diffView.leading[side]-top)*sci(edit,SCI_TEXTHEIGHT);
     diffView.inset[side]=std::min(extra,std::max(0,height-px(42)));
-    MoveWindow(edit,box.left+px(6),box.top+px(8)+diffView.inset[side],
-        box.right-box.left-px(12),height-diffView.inset[side],TRUE);
+    SetWindowPos(edit,nullptr,box.left+px(6),box.top+px(8)+diffView.inset[side],
+        box.right-box.left-px(12),height-diffView.inset[side],SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS);
 }
 
 void Window::layoutDiff() {
@@ -267,9 +267,11 @@ void Window::layoutDiff() {
     diffView.map={editorRight-px(13),reportY+px(7),editorRight,lower-px(6)};
     if (!registered) return;
     diffView.drawing=true;
+    const bool restyle=diffView.styleDpi!=dpi || diffView.styleNight!=night;
     for (int side=0;side<2;++side) {
         auto& edit=diffEdit[side];
-        if (!edit) {
+        const bool creating=!edit;
+        if (creating) {
             edit=CreateWindowExW(0,L"Scintilla",L"",WS_CHILD|WS_TABSTOP|WS_CLIPCHILDREN,
                 0,0,0,0,hwnd,HMENU(INT_PTR(250+side)),GetModuleHandleW(nullptr),nullptr);
             RevokeDragDrop(edit);
@@ -297,18 +299,23 @@ void Window::layoutDiff() {
             sci(edit,SCI_SETEOLMODE,SC_EOL_CRLF);
             sci(edit,SCI_SETMODEVENTMASK,SC_MOD_INSERTTEXT|SC_MOD_DELETETEXT);
         }
-        style(edit,side);
+        if (creating || restyle) {
+            style(edit,side);
+            sci(edit,SCI_SETMARGINWIDTHN,1,px(14));
+            sci(edit,SCI_SETMARGINLEFT,0,px(5));
+            sci(edit,SCI_SETEXTRAASCENT,px(3));
+            sci(edit,SCI_SETEXTRADESCENT,px(2));
+        }
         const int digits=int(std::to_string(diffView.lineBase[side]+sci(edit,SCI_GETLINECOUNT)).size());
-        sci(edit,SCI_SETMARGINWIDTHN,0,std::max(px(39),sci(edit,SCI_TEXTWIDTH,STYLE_LINENUMBER,LPARAM("9"))*(digits+1)));
-        sci(edit,SCI_SETMARGINWIDTHN,1,px(14));
-        sci(edit,SCI_SETMARGINLEFT,0,px(5));
-        sci(edit,SCI_SETEXTRAASCENT,px(3));
-        sci(edit,SCI_SETEXTRADESCENT,px(2));
+        const int margin=std::max(px(39),sci(edit,SCI_TEXTWIDTH,STYLE_LINENUMBER,LPARAM("9"))*(digits+1));
+        if (sci(edit,SCI_GETMARGINWIDTHN,0)!=margin) sci(edit,SCI_SETMARGINWIDTHN,0,margin);
         auto& box=diffBox[side];
         box={side?mid+px(20):left,reportY,side?editorRight-px(18):mid-px(20),lower};
         positionDiff(side,sci(edit,SCI_GETFIRSTVISIBLELINE));
         ShowWindow(edit,SW_SHOWNA);
     }
+    diffView.styleDpi=dpi;
+    diffView.styleNight=night;
     diffView.drawing=false;
     if (diffView.wrap && !scanning && !diffDirty && report->text) SetTimer(hwnd,34,120,nullptr);
 }

@@ -5,7 +5,6 @@
 
 FolderSizes folderSizes;
 
-constexpr Bytes incomplete=ULLONG_MAX;
 constexpr DWORD offline=FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN;
 
 struct SizeScan {
@@ -26,29 +25,33 @@ struct SizeScan {
         return !job.cancelled && !job.interrupted;
     }
 
-    bool read(Bytes id,Bytes& direct,vector<Bytes>& children);
+    struct Frame {
+        Bytes id,parent,direct=0,sum=0;
+        vector<Bytes> children;
+        size_t next=0;
+        bool partial=false;
+    };
+    bool read(Frame& frame);
     bool measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRoot,bool force,FolderTotal& result,
                  std::unique_lock<std::mutex>& transaction);
 };
 
-bool SizeScan::read(Bytes id,Bytes& direct,vector<Bytes>& children) {
+bool SizeScan::read(Frame& frame) {
     if (buffer.empty()) buffer.resize(64*1024);
     std::unique_lock<std::mutex> turn;
     if (gate) turn=std::unique_lock(*gate);
     FILE_ID_DESCRIPTOR descriptor{};
     descriptor.dwSize=sizeof(descriptor);
     descriptor.Type=FileIdType;
-    descriptor.FileId.QuadPart=id;
+    descriptor.FileId.QuadPart=frame.id;
     const auto dir=OpenFileById(volume,&descriptor,FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
         FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
     if (dir==INVALID_HANDLE_VALUE) {
         if (GetLastError()!=ERROR_ACCESS_DENIED) return false;
-        direct=incomplete;
+        frame.partial=true;
         return true;
     }
-    Bytes bytes=0;
-    bool partial=false;
     DWORD error=ERROR_CANCELLED;
     while (!job.cancelled && !job.interrupted) {
         if (!GetFileInformationByHandleEx(dir,FileIdBothDirectoryInfo,buffer.data(),DWORD(buffer.size()))) {
@@ -68,12 +71,12 @@ bool SizeScan::read(Bytes id,Bytes& direct,vector<Bytes>& children) {
                 if (name==L"." || name==L"..") continue;
             }
             if (flags&(FILE_ATTRIBUTE_REPARSE_POINT|offline)) {
-                partial=true;
+                frame.partial=true;
                 continue;
             }
             job.scanned.fetch_add(1,std::memory_order_relaxed);
-            if (!(flags&FILE_ATTRIBUTE_DIRECTORY)) bytes+=entry.EndOfFile.QuadPart;
-            if (flags&FILE_ATTRIBUTE_DIRECTORY) children.push_back(entry.FileId.QuadPart);
+            if (!(flags&FILE_ATTRIBUTE_DIRECTORY)) frame.direct+=entry.EndOfFile.QuadPart;
+            if (flags&FILE_ATTRIBUTE_DIRECTORY) frame.children.push_back(entry.FileId.QuadPart);
         } while (next);
         if (GetTickCount64()-last<100) continue;
         if (gate) turn.unlock();
@@ -81,19 +84,12 @@ bool SizeScan::read(Bytes id,Bytes& direct,vector<Bytes>& children) {
         if (gate) turn.lock();
     }
     CloseHandle(dir);
-    direct=partial?incomplete:bytes;
     return !job.cancelled && (error==ERROR_NO_MORE_FILES || error==ERROR_FILE_NOT_FOUND);
 }
 
 
 bool SizeScan::measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRoot,bool force,FolderTotal& result,
                  std::unique_lock<std::mutex>& transaction) {
-    struct Frame {
-        Bytes id,parent,direct=0,sum=0;
-        vector<Bytes> children;
-        size_t next=0;
-        bool partial=false;
-    };
     vector<Frame> stack;
     const auto start=[&](Bytes id,Bytes parent,const CachedDirectory& cached) {
         auto& frame=stack.emplace_back(Frame{id,parent});
@@ -115,12 +111,10 @@ bool SizeScan::measure(SizeTree& tree,Bytes root,const CachedDirectory& cachedRo
         if (!source) {
             // Only directory reads can overlap. Both walks share one SQLite transaction.
             transaction.unlock();
-            const bool complete=read(id,frame.direct,frame.children);
+            const bool complete=read(frame);
             transaction.lock();
             if (!complete || job.interrupted || job.cancelled) return false;
         }
-        frame.partial=frame.direct==incomplete;
-        if (frame.partial) frame.direct=0;
         if (cached.state!=CachedDirectory::Missing) std::sort(frame.children.begin(),frame.children.end());
         tree.prepare(id,parent,cached,frame.children);
         return true;
@@ -422,6 +416,7 @@ void FolderSizes::process(SizeTree* tree,HANDLE volume,DWORD serial,const Indexe
                 if (tree && identity(path,drive,id) && drive==serial) {
                     std::unique_lock transaction(database);
                     const auto node=tree->get(id);
+                    if (!check || node.state!=CachedDirectory::Missing) tree->visit(id,node.parent);
                     if (!manual && node.state==CachedDirectory::Clean) {
                         total.bytes=node.total;
                         putVisible(request,i,total);
@@ -480,17 +475,42 @@ void FolderSizes::run() {
         return readable;
     };
     updateBytes();
+    bool maintenance=hasTree;
+    const auto work=[&] {
+        return stopping || cacheState==CacheState::Clearing || cacheState==CacheState::Measuring ||
+               (!requests.empty() && !transfers);
+    };
+    const auto idle=[&] {
+        std::lock_guard guard(lock);
+        return !work() && !transfers && cacheWriter && !ProfileScan::activeScans &&
+               GetTickCount64()>=ProfileScan::deferUntil;
+    };
     std::unique_lock guard(lock);
+    auto delay=std::chrono::seconds(15);
     for (;;) {
-        wake.wait(guard,[&] {
-            return stopping || cacheState==CacheState::Clearing || cacheState==CacheState::Measuring ||
-                   (!requests.empty() && !transfers);
-        });
+        if (!maintenance) wake.wait(guard,work);
+        if (maintenance && !wake.wait_for(guard,delay,work)) {
+            guard.unlock();
+            if (idle()) {
+                try {
+                    maintenance=tree.maintain(file,idle);
+                    delay=std::chrono::seconds(2);
+                } catch (SizeTree::Error) {
+                    tree.close();
+                    maintenance=false;
+                }
+                updateBytes();
+            }
+            guard.lock();
+            continue;
+        }
+        delay=std::chrono::seconds(15);
         const auto action=cacheState.load();
         if (action==CacheState::Clearing || action==CacheState::Measuring) {
             guard.unlock();
             bool ok=true;
             if (action==CacheState::Clearing) {
+                maintenance=false;
                 tree.close();
                 for (const auto& path:{file,legacy}) {
                     if (DeleteFileW(path.c_str())) continue;
@@ -571,6 +591,7 @@ void FolderSizes::run() {
                     }
                     process(&tree,volume.get(),info.dwVolumeSerialNumber,sizes.get());
                     tree.commit(journal);
+                    maintenance=tree.maintenance;
                 }
             } catch (SizeTree::Error) {
                 tree.close();

@@ -74,6 +74,7 @@ void Window::hint(Command action) {
     case RotateImage: tip=tr(Text::TurnImage); break;
     case TextOptions: tip=tr(Text::PreviewMenu); break;
     case CompareOptions: tip=tr(Text::CompareTitle); break;
+    case CopyAcross: tip=wstring(tr(active?Text::FromRight:Text::FromLeft))+L"  Ctrl+Shift+C"; break;
     case Dual: tip=tr(Text::Split); break;
     case Tasks: tip=tr(Text::FileTasks); break;
     case QueueMenu: tip=tr(Text::QueueMenu); break;
@@ -316,6 +317,20 @@ void Window::compareEdits(bool reload,int picked,Path file) {
     beginReport(std::move(paths[0]),std::move(paths[1]),false,std::move(inputs),-1,!reload && (!diffView.book || diffView.book->preview));
 }
 
+std::shared_ptr<Analysis> Window::startProfile(bool background,bool force) {
+    auto job=std::make_shared<Analysis>();
+    job->tool=Tool::Space;
+    job->root=places.front().path;
+    job->hidden=hidden;
+    job->profile=std::make_shared<ProfileScan>();
+    job->profile->file=data/L"space.cache";
+    job->profile->background=background;
+    job->profile->force=force;
+    if (!background) job->spaceTarget=hwnd;
+    std::thread([job]{job->run();}).detach();
+    return job;
+}
+
 void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::Inputs inputs,int page,bool previewLarge) {
     KillTimer(hwnd,30);
     if (tool==Tool::TextDiff && diffView.formatted) jsonView(false);
@@ -359,6 +374,24 @@ void Window::beginReport(Path root,Path right,bool forceSpace,TextComparison::In
             std::erase_if(spacePrefetch,[&](const auto& previous) {
                 return under(previous->root,root) || under(root,previous->root);
             });
+        }
+        const bool home=!places.empty() && data.parent_path()==places.front().path &&
+            !_wcsicmp(root.c_str(),places.front().path.c_str());
+        if (home) {
+            for (auto window:liveWindows) KillTimer(window->hwnd,114);
+            if (warmSpace && (forceSpace || !warmSpace->matchesSpace(root,hidden))) {
+                warmSpace->cancelled=true;
+                warmSpace->profile->activate();
+                warmSpace.reset();
+            }
+            report=warmSpace?std::move(warmSpace):startProfile(false,forceSpace);
+            report->spaceTarget=hwnd;
+            report->profile->activate();
+            scanning=true;
+            scanStarted=GetTickCount64();
+            SetTimer(hwnd,30,100,nullptr);
+            refreshReport();
+            return;
         }
         if (!forceSpace) {
             const auto matches=[&](const auto& previous){return previous->matchesSpace(root,hidden);};

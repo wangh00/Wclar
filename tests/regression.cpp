@@ -1,5 +1,6 @@
 #include "ui/window.h"
 #include "ui/glass.h"
+#include "operations/size_tree.h"
 #include <Scintilla.h>
 #include <cstdio>
 #include <fstream>
@@ -96,7 +97,10 @@ static bool spaceMap(HWND parent,const Path& base) {
     view.pointer={(box.left+box.right)/2,(box.top+box.bottom)/2};
     const auto mark=view.spaceAt(view.pointer);
     CHECK(mark==&view.spaceMarks.back());
+    view.animate=true;
     view.trackSpace(mark->row,mark->count);
+    CHECK(!view.spaceHover.duration);
+    view.animate=false;
     CHECK(view.spaceHot==tail.row && view.spaceHotCount==tail.count);
     NMTTDISPINFOW tooltip{};
     tooltip.hdr.code=TTN_GETDISPINFOW;
@@ -538,6 +542,12 @@ static bool textComparison(const Path& base,HWND parent) {
         CHECK(view.diffBox[0].right<view.diffBox[1].left);
         CHECK(view.diffBox[0].right-view.diffBox[0].left>140);
     }
+    for (int dpi:{120,144,168,192,96}) {
+        view.dpi=dpi;
+        view.layoutDiff();
+        for (const auto editor:view.diffEdit)
+            CHECK(SendMessageW(editor,SCI_GETMARGINWIDTHN,1,0)==view.px(14));
+    }
     view.diffMenu(9);
     CHECK(SendMessageW(edit,SCI_GETWRAPMODE,0,0)==SC_WRAP_WORD);
     view.diffMenu(9);
@@ -817,6 +827,128 @@ static bool firstDirectory(const Path& base) {
     return true;
 }
 
+static bool profileSpace(HWND parent,const Path& base) {
+    const auto root=base/L"profile";
+    Window::data=root/L".wclar";
+    fs::create_directories(Window::data);
+    const auto file=Window::data/L"space.cache";
+    const auto nested=root/L"Downloads"/L"deep";
+    fs::create_directories(nested);
+    fs::create_directory(root/L"工作");
+    std::ofstream(nested/L"note.txt")<<"abc";
+    std::ofstream(root/L"工作"/L"x.jpg")<<"12345";
+    Window view;
+    view.hwnd=parent;
+    view.places.push_back({Text::Home,L"",root});
+    view.results=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_OWNERDATA,0,0,460,440,parent,nullptr,nullptr,nullptr);
+    view.tool=Tool::Space;
+    view.content={0,0,1000,720};
+    const auto finish=[&] {
+        const auto limit=GetTickCount64()+10000;
+        while (view.scanning && GetTickCount64()<limit) {
+            view.updateSpace();
+            if (view.scanning) Sleep(1);
+        }
+        return !view.scanning && !view.report->provisional && view.report->issue.empty();
+    };
+    cacheWriter=true;
+    view.beginReport(root);
+    CHECK(finish() && view.report->total==8 && view.report->stats.all.count==2);
+    CHECK(fs::file_size(file)>0 && fs::file_size(file)<=2*1024*1024);
+    view.releaseReport();
+    Window::spaceHistory.clear();
+    Window::spacePrefetch.clear();
+    std::ofstream(nested/L"note.txt")<<"changed";
+    fs::rename(root/L"工作",root/L"资料");
+    view.beginReport(root);
+    CHECK(finish() && view.report->total==12 && view.report->stats.all.count==2);
+    CHECK(view.report->stats.groups[size_t(SpaceKind::Image)].ranked.front()->path==root/L"资料"/L"x.jpg");
+    auto warm=view.startProfile(true,false);
+    Window::warmSpace=warm;
+    const auto deadline=GetTickCount64()+10000;
+    while (!warm->ready && GetTickCount64()<deadline) {
+        std::unique_lock guard(warm->batchLock);
+        if (warm->profile->preview && warm->profile->preview->stats.all.count==2) break;
+        guard.unlock();
+        Sleep(1);
+    }
+    CHECK(!warm->ready && warm->profile->completed==warm->profile->folders);
+    fs::remove_all(root/L"资料");
+    std::ofstream(nested/L"note.txt")<<"a";
+    std::ofstream(root/L"new.mp4")<<"new";
+    view.beginReport(root);
+    CHECK(view.report==warm && !Window::warmSpace);
+    CHECK(finish());
+    CHECK(view.report->total==4 && view.report->stats.all.count==2);
+    CHECK(!view.report->stats.groups[size_t(SpaceKind::Image)].count);
+    view.toolCommand(ScanAgain,0);
+    CHECK(finish() && view.report->total==4 && view.report->profile->force);
+    CHECK(SetFileAttributesW(file.c_str(),FILE_ATTRIBUTE_NORMAL));
+    std::ofstream(file,std::ios::binary|std::ios::trunc)<<"bad";
+    std::ofstream(nested/L"note.txt")<<"123456";
+    view.beginReport(root);
+    CHECK(finish() && view.report->total==9 && fs::file_size(file)>3);
+    view.hidden=HiddenFiles;
+    view.beginReport(root);
+    CHECK(finish() && view.report->total==9+fs::file_size(file));
+    view.releaseReport();
+    Window::spaceHistory.clear();
+    Window::spacePrefetch.clear();
+    cacheWriter=false;
+    Window::data=base;
+    DestroyWindow(view.results);
+    return true;
+}
+
+static bool directoryCache(const Path& base) {
+    const auto file=base/L"tree-test.db";
+    constexpr Bytes root=0xFEDC123456789ABC,child=0xABCD123456789ABC;
+    constexpr DWORD serial=0xffffabcd;
+    SizeTree tree;
+    Catalog journal{};
+    journal.journal=317;
+    journal.cursor=12;
+    tree.begin(file,serial,0);
+    tree.prepare(root,0,{},{child});
+    tree.prepare(child,root,{},{});
+    tree.put(child,root,123,123);
+    tree.put(root,0,4,127);
+    tree.commit(journal);
+    tree.close();
+    tree.begin(file,serial,HiddenFiles);
+    CHECK(tree.get(root).state==CachedDirectory::Missing);
+    tree.prepare(root,0,{},{});
+    tree.put(root,0,1024,1024);
+    tree.commit(journal);
+    tree.begin(file,serial,0);
+    CHECK(tree.get(child).parent==root && tree.get(child).total==123);
+    CHECK(tree.get(root).direct==4 && tree.get(root).total==127);
+    vector<Bytes> children;
+    tree.children(root,children);
+    CHECK(children.size()==1 && children[0]==child);
+    tree.prepare(child,root,tree.get(child),{});
+    CHECK(tree.get(root).state==CachedDirectory::Descendants);
+    tree.commit(journal);
+    tree.begin(file,serial,0);
+    tree.propagate(root);
+    CHECK(tree.get(root).state==CachedDirectory::Descendants);
+    tree.put(child,root,456,456);
+    tree.propagate(root);
+    CHECK(tree.get(root).state==CachedDirectory::Clean && tree.get(root).total==460);
+    tree.prepare(root,0,tree.get(root),{});
+    CHECK(!tree.get(child).parent);
+    tree.rollback();
+    CHECK(tree.get(child).parent==root && tree.get(root).state==CachedDirectory::Descendants);
+    tree.begin(file,serial,0);
+    CHECK(tree.sync(INVALID_HANDLE_VALUE,journal,13,[](size_t){return true;}));
+    tree.commit(journal);
+    CHECK(tree.get(root).state==CachedDirectory::Missing);
+    tree.begin(file,serial,HiddenFiles);
+    CHECK(tree.get(root).total==1024);
+    tree.rollback();
+    return true;
+}
+
 static bool regression(const Path& base) {
     Window::data=base;
     Window window;
@@ -825,7 +957,9 @@ static bool regression(const Path& base) {
                              window.hwnd,nullptr,nullptr,nullptr);
     CHECK(window.log);
     CHECK(firstDirectory(base));
+    CHECK(directoryCache(base));
     CHECK(spaceMap(window.hwnd,base));
+    CHECK(profileSpace(window.hwnd,base));
     CHECK(textComparison(base,window.hwnd));
     const auto left=base/L"left",right=base/L"right";
     fs::create_directory(left);
@@ -1327,6 +1461,6 @@ int wmain() {
     fs::remove_all(base);
     OleUninitialize();
     if (!passed) return 1;
-    std::puts("Passed: first directory layout and listing, text comparison, byte offsets, Unicode highlighting, editor undo and folding, space map grouping and navigation, session results and rescan, synchronization, cancellation, multi-window conflicts, retry, undo/redo, content search, parallel matching, MFT refill, filtered pagination, settings merging, index limits and cleanup, folder size priorities, deduplication and refill");
+    std::puts("Passed: first directory layout and listing, text comparison, byte offsets, Unicode highlighting, editor undo and folding, space map grouping and navigation, profile cache and warm handoff, session results and rescan, synchronization, cancellation, multi-window conflicts, retry, undo/redo, content search, parallel matching, MFT refill, filtered pagination, settings merging, index limits and cleanup, compact directory cache, folder size priorities, deduplication and refill");
     return 0;
 }

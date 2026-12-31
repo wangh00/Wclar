@@ -99,9 +99,57 @@ void Window::updateSpace() {
             if (peer->report==report) return;
         }
     }
+    if (job.profile && !complete) {
+        std::shared_ptr<Analysis> snapshot;
+        {
+            std::lock_guard guard(job.batchLock);
+            snapshot=std::move(job.profile->preview);
+        }
+        if (snapshot) {
+            job.provisional=snapshot->provisional;
+            job.rows=std::move(snapshot->rows);
+            job.stats=std::move(snapshot->stats);
+            job.total=snapshot->total;
+            if (job.provisional) job.orderSpace();
+        }
+        const auto seconds=(GetTickCount64()-scanStarted)/1000;
+        const auto done=job.profile->completed.load();
+        const auto folders=job.profile->folders.load();
+        for (auto peer:spaceWindows) {
+            if (peer->report!=report) continue;
+            if (!snapshot && peer->countedFolders==done && peer->totalFolders==folders && peer->scanSeconds==seconds) continue;
+            peer->countedFolders=done;
+            peer->totalFolders=folders;
+            peer->scanSeconds=seconds;
+            if (snapshot) {
+                peer->displaySpace(job.provisional);
+                InvalidateRect(peer->results,nullptr,FALSE);
+            }
+            peer->refreshReport();
+        }
+        return;
+    }
+    if (job.profile && (job.provisional || job.spaceOrder.empty())) {
+        countedFolders=totalFolders=0;
+        job.provisional=false;
+        job.rows.clear();
+        job.spaceOrder.clear();
+        job.spaceEnds.clear();
+        job.stats={};
+        job.total=0;
+        for (auto peer:spaceWindows) {
+            if (peer->report!=report) continue;
+            ListView_SetItemCount(peer->results,0);
+            peer->rowIndex.clear();
+            peer->spaceFiles.clear();
+            peer->spaceMarks.clear();
+            peer->spaceLevels.clear();
+        }
+    }
     SpaceBatch batch;
     {
         std::lock_guard guard(job.batchLock);
+        if (job.profile) job.profile->preview.reset();
         std::swap(batch,job.pending);
     }
     const auto seconds=(GetTickCount64()-scanStarted)/1000;
@@ -311,7 +359,7 @@ void Window::displaySpace(bool reset) {
         if (!scanning) play(spaceMotion,220);
         refreshReport();
     }
-    if (reportFilter==0 && scanning) {
+    if (reportFilter==0 && scanning && !job.provisional) {
         if (reset) layoutTool();
         while (rowIndex.size()<job.rows.size()) rowIndex.push_back(rowIndex.size());
         const bool empty=!ListView_GetItemCount(results);
@@ -658,9 +706,10 @@ COLORREF Window::spaceColor(int row) const {
 void Window::arrangeSpace() {
     if (spaceHot>=0) hint(ShowTool);
     spaceMarks.clear();
+    spaceHover={};
     spaceHot=spacePressed=-1;
     spaceHotCount=1;
-    if (scanning || !report || (!report->total && !fileRanking())) return;
+    if (!report || (scanning && !report->provisional) || (!report->total && !fileRanking())) return;
     const int w=spacePlot.right-spacePlot.left,h=spacePlot.bottom-spacePlot.top;
     const int left=spacePlot.left,top=spacePlot.top;
     if (fileRanking() || reportFilter==3) {
@@ -742,7 +791,8 @@ void Window::trackSpace(int row,int count) {
     spaceHot=row;
     spaceHotCount=count;
     if (row>=0) ListView_RedrawItems(results,row,row+count-1);
-    play(spaceHover,150);
+    spaceHover={};
+    if (row>=0 && reportFilter==2 && !fileRanking()) play(spaceHover,150);
     InvalidateRect(hwnd,&spacePlot,FALSE);
     const RECT footer{content.left,content.bottom,content.right,content.bottom+px(32)};
     InvalidateRect(hwnd,&footer,FALSE);
@@ -823,7 +873,7 @@ void Window::paintSpacePlot(HDC dc) {
     const int w=spacePlot.right-spacePlot.left,h=spacePlot.bottom-spacePlot.top;
     const int x=spacePlot.left+w/2,y=spacePlot.top+h/2;
     const auto& job=*report;
-    if (scanning || spaceMarks.empty()) {
+    if ((scanning && !job.provisional) || spaceMarks.empty()) {
         glass(dc,spacePlot,Material::Card);
         const auto title=scanning?Text::Measuring:reportFilter?Text::SpaceEmpty:Text::NoUsage;
         if (!scanning) {
@@ -1062,7 +1112,7 @@ void Window::drawSpace(HDC dc) {
     const auto shown=spaceLevels.empty()?spaceFrom+Bytes((job.total-spaceFrom)*double(spaceNumber.value)):spaceTotal();
     const auto scope=spaceLevels.empty()?Text::SpaceLogical:Text::SpaceGroupSize;
     const bool partial=job.cancelled || job.skipped>job.links;
-    const auto heading=scanning?Text::Scanning:partial?Text::SpacePartial:scope;
+    const auto heading=job.provisional?Text::Reconciling:scanning?Text::Scanning:partial?Text::SpacePartial:scope;
     label(dc,{left+px(3),px(104),left+width/2,px(126)},tr(heading),captionFont,muted);
     label(dc,{left+px(2),px(121),left+width/2,px(160)},formatSize(shown),spaceFont,ink);
     if (job.capacity) {

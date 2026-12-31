@@ -15,7 +15,15 @@ class SizeTree {
     sqlite3* db=nullptr;
     std::map<std::string_view,sqlite3_stmt*> statements;
     Bytes scope=0;
-    int before=0;
+    bool compact=false, saturated=false;
+    int before=0, inserted=0;
+    unsigned batch=0;
+    std::map<std::pair<Bytes,Bytes>,unsigned> recent;
+    Bytes key(Bytes id) const;
+    void open(const Path& file);
+    int scalar(const char* sql);
+    int usedPages();
+    void trim(int used,int roots);
     LONGLONG persisted=0;
     std::map<Bytes,LONGLONG> cursors;
     void exec(const char* sql);
@@ -30,6 +38,9 @@ public:
     bool sync(HANDLE volume,Catalog& journal,LONGLONG first,const Pulse& proceed);
     void commit(const Catalog& journal);
     void rollback();
+    bool maintain(const Path& file,std::function<bool()> idle);
+    bool maintenance=false;
+    void visit(Bytes id,Bytes parent);
     CachedDirectory get(Bytes id);
     void children(Bytes id,vector<Bytes>& result);
     void prepare(Bytes id,Bytes parent,const CachedDirectory& previous,const vector<Bytes>& children);

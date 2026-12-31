@@ -483,8 +483,8 @@ static void drawSymbol(HDC dc,RECT box,Command cmd,int index,COLORREF color,int 
     Pen pen(Color(GetRValue(color),GetGValue(color),GetBValue(color)),1.55f);
     pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
     pen.SetLineJoin(LineJoinRound);
-    if (cmd==Place) {
-        switch (index) {
+    if (cmd==Place || (cmd==ShowTool && index==int(Tool::Computer))) {
+        switch (cmd==Place?index:1) {
         case 0: {
             const Point house[]{{2,9},{10,2},{18,9},{16,9},{16,17},{12,17},{12,12},{8,12},{8,17},{4,17},{4,9}};
             g.DrawPolygon(&pen,house,ARRAYSIZE(house));
@@ -532,6 +532,41 @@ static void drawSymbol(HDC dc,RECT box,Command cmd,int index,COLORREF color,int 
             return;
         }
         }
+    }
+    if (cmd==RecyclePage || cmd==Recycle) {
+        const Point bin[]{{4,5},{5,18},{15,18},{16,5}};
+        g.DrawLines(&pen,bin,4);
+        g.DrawLine(&pen,2,5,18,5);
+        g.DrawLine(&pen,8,2,12,2);
+        g.DrawLine(&pen,8,9,8,14);
+        g.DrawLine(&pen,12,9,12,14);
+        return;
+    }
+    if (cmd==RemoteConnections) {
+        const Point rear[]{{5,13},{2,13},{2,3},{15,3},{15,6}};
+        g.DrawLines(&pen,rear,5);
+        g.DrawRectangle(&pen,7,8,11,8);
+        g.DrawLine(&pen,10,18,15,18);
+        return;
+    }
+    if (cmd==Settings) {
+        g.DrawEllipse(&pen,4,4,12,12);
+        g.DrawEllipse(&pen,8,8,4,4);
+        for (int i=0;i<8;++i) {
+            g.DrawLine(&pen,10,2,10,4);
+            g.TranslateTransform(10,10);
+            g.RotateTransform(45);
+            g.TranslateTransform(-10,-10);
+        }
+        return;
+    }
+    if (cmd==Tasks) {
+        for (int y:{4,10,16}) {
+            const Point check[]{{2,y},{3,y+1},{6,y-2}};
+            g.DrawLines(&pen,check,3);
+            g.DrawLine(&pen,9,y,18,y);
+        }
+        return;
     }
     if (cmd==Dual || cmd==Preview) {
         g.DrawRectangle(&pen,2,3,16,14);
@@ -607,6 +642,23 @@ void Window::button(HDC dc,RECT r,Command cmd,int side,int index,const wstring& 
         label(dc,{r.left+px(10),r.top,r.right-px(10),r.bottom},name,captionFont,hot?ink:muted);
         return;
     }
+    if (icon.empty() && (cmd==Dual || cmd==Preview || cmd==Tasks)) {
+        RECT box=r;
+        if (!name.empty()) {
+            const auto face=selected?strong:font;
+            SelectObject(dc,face);
+            SIZE text{};
+            GetTextExtentPoint32W(dc,name.c_str(),int(name.size()),&text);
+            const int advance=px(26);
+            box.left+=std::max(px(3),int(r.right-r.left-advance-text.cx)/2);
+            box.right=box.left+px(18);
+            r.left=box.left+advance;
+            r.right-=px(2);
+            label(dc,r,name,face,textColor);
+        }
+        const int pulseSize=cmd==Dual?int(px(3)*(1-splitMotion.value)):0;
+        return drawSymbol(dc,box,cmd,index,iconColor,px(19)-inset-pulseSize);
+    }
     if (!icon.empty()) {
         RECT box=r;
         if (!name.empty()) box.right=r.left+px(36);
@@ -614,7 +666,7 @@ void Window::button(HDC dc,RECT r,Command cmd,int side,int index,const wstring& 
         const bool folder=icon==L"\uE8B7";
         const int symbol=cmd==Place && index>=int(places.size())?
             int(std::ranges::find(places,icon,&PlaceItem::icon)-places.begin()):index;
-        const bool vectorIcon=(utility && index!=int(Tool::Computer)) || cmd==Dual || (cmd==Preview && !name.empty()) ||
+        const bool vectorIcon=utility || cmd==RecyclePage || cmd==Recycle || cmd==RemoteConnections || cmd==Settings ||
             (cmd==Place && symbol<int(places.size()));
         if (folder) {
             int cellWidth,cellHeight;
@@ -1203,7 +1255,7 @@ void Window::tick() {
     const bool resizing=taskMotion.duration || previewMotion.duration;
     const double maxStep=frameWait?framePeriod*1.25:20;
     for (auto motion:{&launchMotion,&tabMotion,&sideMotion,&hoverMotion,&focusMotion,&graphMotion,&spaceMotion,&spaceHover,&spaceNumber,&reveal,&pressMotion,&filterMotion,&taskMotion,&previewMotion,&treeMotion,&pathMotion,
-                      &rowMotion,&scrollMotion,&wheelMotion,&tabSizeMotion,&dragMotion,&paneMotion,&imageMotion}) {
+                      &rowMotion,&scrollMotion,&wheelMotion,&tabSizeMotion,&dragMotion,&paneMotion,&splitMotion,&imageMotion}) {
         if (!motion->duration) continue;
         const float previous=motion->value;
         if (navigationTick && (motion==&treeMotion || motion==&pathMotion || motion==&reveal)) {
@@ -1310,7 +1362,22 @@ void Window::tick() {
                 if (p.list==enteringList && IsWindowVisible(p.empty)) InvalidateRect(p.empty,nullptr,TRUE);
             continue;
         }
-        if (resizing && tool==Tool::Browse) continue;
+        if (motion==&splitMotion) {
+            if (tool!=Tool::Browse) continue;
+            const auto button=std::ranges::find(hits,Dual,&Hit::command);
+            if (button!=hits.end()) InvalidateRect(hwnd,&button->rect,FALSE);
+            if (dual) {
+                const RECT bar{panes[0].area.right,content.top,panes[1].area.left,content.bottom};
+                InvalidateRect(hwnd,&bar,FALSE);
+            }
+            continue;
+        }
+        if (motion==&paneMotion) {
+            if (tool==Tool::Browse && dual)
+                for (auto& p:panes) InvalidateRect(hwnd,&p.addressBox,FALSE);
+            continue;
+        }
+        if (motion==&taskMotion || motion==&previewMotion) continue;
         if (motion==&hoverMotion) {
             for (int index:{hover,previousHover})
                 if (size_t(index)<hits.size()) InvalidateRect(hwnd,&hits[index].rect,FALSE);

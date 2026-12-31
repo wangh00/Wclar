@@ -1,4 +1,5 @@
 #include "analysis.h"
+#include "space_cache.h"
 #include "filesystem/remote.h"
 #include <unordered_map>
 #include <numeric>
@@ -102,6 +103,8 @@ void SkipDetails::append(const SkipDetails& other) {
 struct SpaceCollector {
     const ReviewRules& rules;
     SpaceStats delta;
+    ProfileBranch* branch=nullptr;
+    vector<BYTE> records;
     SkipDetails details;
     std::shared_ptr<Analysis> child;
     bool protectedPath=false, downloads=false, temporary=false, dependencies=false;
@@ -139,6 +142,10 @@ struct SpaceCollector {
         if (!time || time>=rules.now) return Kind::Count;
         const auto age=rules.now-time;
         constexpr Bytes day=86400ull*10000000;
+        if (branch) {
+            if (downloads && age<=90*day) branch->expires=std::min(branch->expires,time+90*day);
+            if (size>100*mb && age<=180*day) branch->expires=std::min(branch->expires,time+180*day);
+        }
         if (downloads && age>90*day) {
             if (type==Kind::Installer || !_wcsicmp(PathFindExtensionW(name),L".exe")) return Kind::OldInstaller;
             return Kind::OldDownload;
@@ -172,11 +179,13 @@ struct SpaceCollector {
         if (!details.items.empty()) {
             batch.details.append(details);
             if (child) child->details.append(details);
+            if (branch) branch->details.append(details);
             details.items.clear();
         }
         if (!delta.all.count) return;
         batch.stats.merge(delta);
         if (child) child->stats.merge(delta);
+        if (branch) branch->stats.merge(delta);
         delta={};
     }
 };
@@ -224,6 +233,62 @@ Difference compareFiles(ToolRow& row,Analysis& job,vector<BYTE>& buffers) {
 
 template<class Visit>
 DWORD readFolder(Analysis& job,const Path& folder,size_t& skipped,Visit visit,SpaceCollector* collector=nullptr) {
+    const auto entry=[&](LPCWSTR name,DWORD flags,Bytes size,FILETIME modified,DWORD tag) {
+        if (!wcscmp(name,L".") || !wcscmp(name,L"..") || (visibilityOf(flags)&~job.hidden)) return;
+        if (flags&FILE_ATTRIBUTE_REPARSE_POINT || (job.tool!=Tool::Space && (flags&offline))) {
+            if (collector) collector->skip(folder/name,0,tag);
+            ++skipped;
+            return;
+        }
+        job.scanned.fetch_add(1,std::memory_order_relaxed);
+        visit(name,(flags&FILE_ATTRIBUTE_DIRECTORY)?0:size,flags,modified);
+    };
+    // NTFS 一次枚举同时取得目录 ID 和文件元数据，避免逐目录重新打开查 ID。
+    if (collector && !collector->records.empty()) {
+        auto& branch=*collector->branch;
+        const auto dir=CreateFileW(folder.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if (dir!=INVALID_HANDLE_VALUE) {
+            auto& buffer=collector->records;
+            bool started=false;
+            while (!job.cancelled && GetFileInformationByHandleEx(dir,FileIdExtdDirectoryInfo,buffer.data(),DWORD(buffer.size()))) {
+                started=true;
+                DWORD offset=0;
+                do {
+                    const auto& item=*reinterpret_cast<const FILE_ID_EXTD_DIR_INFO*>(buffer.data()+offset);
+                    const auto n=item.FileNameLength/sizeof(wchar_t);
+                    wchar_t name[MAX_PATH+1];
+                    if (n>MAX_PATH) {
+                        CloseHandle(dir);
+                        collector->skip(folder,ERROR_FILENAME_EXCED_RANGE,0,true);
+                        return ERROR_FILENAME_EXCED_RANGE;
+                    }
+                    memcpy(name,item.FileName,item.FileNameLength);
+                    name[n]=0;
+                    const auto flags=item.FileAttributes;
+                    if (flags&FILE_ATTRIBUTE_DIRECTORY && !(flags&FILE_ATTRIBUTE_REPARSE_POINT) &&
+                        !(visibilityOf(flags)&~job.hidden) && wcscmp(name,L".") && wcscmp(name,L"..")) {
+                        Bytes id;
+                        memcpy(&id,item.FileId.Identifier,sizeof(id));
+                        if (branch.directories.size()>=131072 || !id) branch.expires=0;
+                        if (branch.expires) branch.directories.push_back(id);
+                    }
+                    entry(name,flags,item.EndOfFile.QuadPart,{item.LastWriteTime.LowPart,DWORD(item.LastWriteTime.HighPart)},item.ReparsePointTag);
+                    if (!item.NextEntryOffset || job.cancelled) break;
+                    offset+=item.NextEntryOffset;
+                } while (true);
+            }
+            const auto error=GetLastError();
+            CloseHandle(dir);
+            if (error==ERROR_NO_MORE_FILES || job.cancelled) return ERROR_SUCCESS;
+            if (started) {
+                collector->skip(folder,error,0,true);
+                return error;
+            }
+        }
+        branch.expires=0;
+        collector->records.clear();
+    }
     WIN32_FIND_DATAW data;
     const auto search=FindFirstFileExW((folder/L"*").c_str(),FindExInfoBasic,&data,
                                       FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
@@ -235,17 +300,8 @@ DWORD readFolder(Analysis& job,const Path& folder,size_t& skipped,Visit visit,Sp
     }
     do {
         if (job.cancelled || job.interrupted) break;
-        if (!wcscmp(data.cFileName,L".") || !wcscmp(data.cFileName,L"..")) continue;
-        const auto flags=data.dwFileAttributes;
-        if (visibilityOf(flags)&~job.hidden) continue;
-        if (flags&FILE_ATTRIBUTE_REPARSE_POINT || (job.tool!=Tool::Space && (flags&offline))) {
-            if (collector) collector->skip(folder/data.cFileName,0,data.dwReserved0);
-            ++skipped;
-            continue;
-        }
-        job.scanned.fetch_add(1,std::memory_order_relaxed);
-        const Bytes bytes=(flags&FILE_ATTRIBUTE_DIRECTORY)?0:(Bytes(data.nFileSizeHigh)<<32)|data.nFileSizeLow;
-        visit(data.cFileName,bytes,flags,data.ftLastWriteTime);
+        entry(data.cFileName,data.dwFileAttributes,(Bytes(data.nFileSizeHigh)<<32)|data.nFileSizeLow,
+              data.ftLastWriteTime,data.dwReserved0);
     } while (FindNextFileW(search,&data));
     const auto error=GetLastError();
     FindClose(search);
@@ -286,17 +342,16 @@ void enumerate(Analysis& job,const Path& root,Remote* remote,Visit visit) {
     }
 }
 
-void measureSpace(Analysis& job) {
-    const ReviewRules rules;
+void measureSpace(Analysis& job,const ReviewRules& rules,SpaceBatch& pending,SpaceCache* cache) {
     SpaceCollector direct{rules};
     direct.enter(job.root);
     ULARGE_INTEGER capacity{},free{};
     if (GetDiskFreeSpaceExW(job.root.c_str(),nullptr,&capacity,&free)) {
         std::lock_guard guard(job.batchLock);
-        job.pending.capacity=capacity.QuadPart;
-        job.pending.free=free.QuadPart;
+        pending.capacity=capacity.QuadPart;
+        pending.free=free.QuadPart;
     }
-    struct Folder { Path path; size_t index; };
+    struct Folder { Path path; size_t index; const ProfileBranch* saved=nullptr; };
     vector<Folder> roots;
     vector<ToolRow> batch;
     size_t index=0, skipped=0;
@@ -304,11 +359,11 @@ void measureSpace(Analysis& job) {
         const bool first=index && index==batch.size();
         {
             std::lock_guard guard(job.batchLock);
-            for (auto& row:batch) job.pending.added.push_back(std::move(row));
+            for (auto& row:batch) pending.added.push_back(std::move(row));
             batch.clear();
-            job.pending.skipped+=skipped;
+            pending.skipped+=skipped;
             skipped=0;
-            direct.publish(job.pending);
+            direct.publish(pending);
         }
         if (first) job.notifySpace();
     };
@@ -330,25 +385,78 @@ void measureSpace(Analysis& job) {
     }
     if (job.cancelled) return;
 
+    if (cache) {
+        job.profile->folders=roots.size();
+        job.profile->completed=0;
+        for (auto& folder:roots) {
+            const auto found=cache->branches.find(folder.path);
+            if (found!=cache->branches.end()) folder.saved=&found->second;
+        }
+    }
+    auto lastPreview=GetTickCount64();
     std::atomic_size_t next=0;
     const auto scan=[&] {
         while (!job.cancelled) {
             const auto i=next.fetch_add(1);
             if (i>=roots.size()) return;
             const auto& root=roots[i];
+            if (root.saved) {
+                const auto& stats=root.saved->stats;
+                std::lock_guard guard(job.batchLock);
+                const auto state=root.saved->skipped?SizeState::Partial:SizeState::Complete;
+                pending.changes.push_back({root.index,stats.all.bytes,unsigned(stats.all.count),root.saved->skipped,state,root.saved->links});
+                pending.stats.merge(stats);
+                pending.details.append(root.saved->details);
+                ++job.profile->reused;
+                ++job.profile->completed;
+                continue;
+            }
             SpaceCollector collector{rules};
+            ProfileBranch branch;
+            if (cache) {
+                collector.branch=&branch;
+                DWORD serial;
+                Bytes id;
+                if (cache->indexed() && identity(root.path,serial,id)) {
+                    branch.directories.push_back(id);
+                    collector.records.resize(64*1024);
+                }
+            }
             collector.child=std::make_shared<Analysis>();
             SpaceUpdate update{root.index};
             const auto send=[&] {
                 std::lock_guard guard(job.batchLock);
-                job.pending.changes.push_back(update);
-                collector.publish(job.pending);
+                collector.publish(pending);
+                if (cache && cache->streaming && !job.profile->background) {
+                    auto& row=pending.added[update.index];
+                    row.size=update.bytes;
+                    row.state=update.state;
+                    const auto now=GetTickCount64();
+                    if (now-lastPreview>=180 && pending.added.size()<=4096) {
+                        lastPreview=now;
+                        auto snapshot=std::make_shared<Analysis>();
+                        snapshot->rows=pending.added;
+                        snapshot->stats=pending.stats;
+                        snapshot->total=snapshot->stats.all.bytes;
+                        job.profile->preview=std::move(snapshot);
+                        job.notifySpace();
+                    }
+                }
+                if (cache && update.state==SizeState::Counting) return;
+                pending.changes.push_back(update);
             };
             send();
             job.measure(root.path,update,send,&collector);
             if (job.cancelled) return;
             update.state=update.skipped?SizeState::Partial:SizeState::Complete;
             send();
+
+            if (cache) {
+                ++job.profile->completed;
+                branch.skipped=update.skipped;
+                branch.links=update.links;
+                cache->keep(root.path,std::move(branch));
+            }
 
             // Keep the three most expensive first-level scans for immediate drill-down.
             auto& child=collector.child;
@@ -373,10 +481,58 @@ void measureSpace(Analysis& job) {
     };
     vector<std::jthread> workers;
     const auto drive=job.root.root_path();
-    if (roots.size()>1 && GetDriveTypeW(drive.c_str())==DRIVE_FIXED && lowSeekCost(drive)) {
+    if ((!cache || !job.profile->background) && roots.size()>1 && GetDriveTypeW(drive.c_str())==DRIVE_FIXED && lowSeekCost(drive)) {
         for (size_t i=1;i<std::min<size_t>(3,roots.size());++i) workers.emplace_back(scan);
     }
     scan();
+}
+
+thread_local bool warming=false;
+
+void measureProfile(Analysis& job,const ReviewRules& rules) {
+    auto& profile=*job.profile;
+    warming=profile.background && SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
+    SpaceCache cache(job,std::hash<Path>{}(rules.downloads)^std::hash<wstring>{}(rules.temp));
+    bool stored=false;
+    for (int pass=0;!job.cancelled;++pass) {
+        job.children.clear();
+        SpaceBatch batch;
+        measureSpace(job,rules,batch,&cache);
+        if (job.cancelled || !job.issue.empty()) return;
+        cache.streaming=false;
+        for (const auto& change:batch.changes) batch.added[change.index].size=change.bytes;
+        if (!stored) {
+            cache.save(batch);
+            stored=true;
+        }
+        const bool waited=profile.background;
+        if (waited) {
+            auto preview=std::make_shared<Analysis>();
+            preview->provisional=true;
+            preview->rows=batch.added;
+            preview->total=batch.stats.all.bytes;
+            preview->stats=batch.stats;
+            for (const auto& change:batch.changes) preview->rows[change.index].state=change.state;
+            {
+                std::lock_guard guard(job.batchLock);
+                profile.preview=std::move(preview);
+            }
+            --ProfileScan::activeScans;
+            profile.background.wait(true);
+            ++ProfileScan::activeScans;
+            if (job.cancelled) return;
+            if (warming) SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
+            warming=false;
+            cache.resume();
+            cache.changed();
+            pass=-1;
+            continue;
+        }
+        if (pass<2 && cache.changed()) continue;
+        std::lock_guard guard(job.batchLock);
+        job.pending=std::move(batch);
+        return;
+    }
 }
 
 void compareTrees(Analysis& job,vector<BYTE>& buffers) {
@@ -467,6 +623,14 @@ void Analysis::measure(const Path& startFolder,SpaceUpdate& update,const std::fu
         const auto& folder=current.path;
         const bool first=current.branch==SIZE_MAX;
         const auto before=update.bytes, skippedBefore=update.skipped;
+        if (profile) {
+            while (profile->background && !cancelled && GetTickCount64()<ProfileScan::deferUntil) Sleep(25);
+            if (cancelled) return;
+            if (warming && !profile->background) {
+                SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
+                warming=false;
+            }
+        }
         if (collector) collector->enter(folder);
         std::unique_lock<std::mutex> turn;
         if (gate) turn=std::unique_lock(*gate);
@@ -689,7 +853,11 @@ void Analysis::run() {
         return;
     }
     if (tool==Tool::Space) {
-        measureSpace(*this);
+        ++ProfileScan::activeScans;
+        const ReviewRules rules;
+        if (profile) measureProfile(*this,rules);
+        if (!profile) measureSpace(*this,rules,pending,nullptr);
+        --ProfileScan::activeScans;
         ready=true;
         notifySpace();
         return;
